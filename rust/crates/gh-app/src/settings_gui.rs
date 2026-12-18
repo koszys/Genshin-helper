@@ -9,7 +9,7 @@ use crate::state::AppState;
 use serde_json::json;
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
@@ -67,6 +67,17 @@ struct SettingsSlot {
 }
 
 static SETTINGS_SLOT: OnceLock<Mutex<SettingsSlot>> = OnceLock::new();
+static HOTKEY_RECORDING: AtomicBool = AtomicBool::new(false);
+
+/// Marks whether the Control Center UI is currently capturing a new hotkey binding.
+pub fn set_hotkey_recording(active: bool) {
+    HOTKEY_RECORDING.store(active, Ordering::Release);
+}
+
+/// Returns `true` while the Control Center UI is capturing a new hotkey binding.
+pub fn is_hotkey_recording() -> bool {
+    HOTKEY_RECORDING.load(Ordering::Acquire)
+}
 
 fn slot() -> &'static Mutex<SettingsSlot> {
     SETTINGS_SLOT.get_or_init(|| Mutex::new(SettingsSlot::default()))
@@ -135,6 +146,7 @@ pub fn toggle(state: Arc<AppState>) -> bool {
 
 /// Closes the Settings & Updates window if open and waits briefly for thread shutdown.
 pub fn close_window() {
+    set_hotkey_recording(false);
     let (hwnd_raw, join_handle) = {
         let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
         (guard.hwnd, guard.thread.take())

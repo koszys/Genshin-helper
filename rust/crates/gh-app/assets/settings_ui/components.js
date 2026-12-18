@@ -244,6 +244,7 @@ window.GH_COMPONENTS = (() => {
       pill.textContent = displayName || value;
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("mousedown", onMouseDown, true);
+      invoke("hotkey_recording", { active: false }).catch(() => {});
     };
 
     const onKeyDown = (e) => {
@@ -283,6 +284,7 @@ window.GH_COMPONENTS = (() => {
       pill.textContent = t("hk.press_key");
       window.addEventListener("keydown", onKeyDown, true);
       window.addEventListener("mousedown", onMouseDown, true);
+      invoke("hotkey_recording", { active: true }).catch(() => {});
     });
 
     const conflictNodes = conflicts.map((c) => {

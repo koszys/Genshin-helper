@@ -149,6 +149,9 @@ pub fn diagnostic_toast_content(bundle: &Value) -> (String, String, ToastKind, &
 
 /// Shared production hotkey dispatcher invoked by both live `GenshinHelper.exe` and `gh-sim` replay.
 pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
+    if crate::settings_gui::is_hotkey_recording() {
+        return;
+    }
     match action {
         "debug" => {
             let _ = state.handle_debug_action("hotkey_debug", "", true);

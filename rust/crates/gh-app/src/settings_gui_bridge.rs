@@ -58,6 +58,14 @@ pub fn handle_bridge_request(state: &Arc<AppState>, raw_json: &str) -> Value {
             commit_and_apply_config(state, &old_cfg, next)
         }
         "check_hotkey_conflicts" => check_hotkey_conflicts_preview(state, &payload),
+        "hotkey_recording" => {
+            let active = payload
+                .get("active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            crate::settings_gui::set_hotkey_recording(active);
+            Ok(json!({ "ok": true, "active": active }))
+        }
         "gamepad_record" => {
             let mode = payload
                 .get("mode")
