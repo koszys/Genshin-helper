@@ -16,7 +16,7 @@
   "tray.menu.language_vi": "Tiếng Việt (ベトナム語)",
   "tray.menu.language_en": "English (英語)",
   "tray.menu.open_diag": "診断フォルダを開く (Diagnostics)",
-  "tray.menu.open_settings": "設定とアップデート...",
+  "tray.menu.open_settings": "コントロールセンターを開く",
   "tray.menu.open_config": "設定フォルダを開く",
   "tray.menu.check_update": "アップデートを確認 (SHA-256)",
   "tray.menu.update_available": "v{latest} に今すぐ更新 (SHA-256)",
