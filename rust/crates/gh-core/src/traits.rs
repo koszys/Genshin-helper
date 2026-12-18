@@ -169,6 +169,7 @@ pub trait ServerCallbacks: Send + Sync {
         Ok(serde_json::json!({"ok": false, "error": "Provider calibration not configured"}))
     }
     fn on_active_provider_change(&self, _provider_id: &str) {}
+    fn on_client_connected(&self, _provider_id: &str) {}
     fn on_set_gamepad(&self, _payload: &Value) -> CoreResult<Value> {
         Ok(serde_json::json!({"ok": true}))
     }

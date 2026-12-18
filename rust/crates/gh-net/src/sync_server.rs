@@ -189,6 +189,7 @@ struct PollState {
     active_waiters: usize,
     last_sync_info: Option<Value>,
     last_client_poll_ts: Option<Instant>,
+    last_map_connect_ts: Option<Instant>,
     shutdown_requested: bool,
 }
 
@@ -202,6 +203,7 @@ impl PollState {
             active_waiters: 0,
             last_sync_info: None,
             last_client_poll_ts: None,
+            last_map_connect_ts: None,
             shutdown_requested: false,
         }
     }
@@ -605,6 +607,33 @@ async fn notify_provider_if_switched(inner: &Arc<SyncInner>, raw_provider: Optio
         .clone();
     if let Some(cb) = cb_opt {
         let _ = tokio::task::spawn_blocking(move || cb.on_active_provider_change(&new_prov)).await;
+    }
+}
+
+async fn notify_map_client_connected_if_needed(inner: &Arc<SyncInner>, raw_provider: Option<&str>) {
+    const MAP_CONNECT_RETOAST_SECS: f64 = 20.0;
+    let now = Instant::now();
+    let should_notify = {
+        let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+        let fresh = st
+            .last_map_connect_ts
+            .is_none_or(|prev| now.saturating_duration_since(prev).as_secs_f64() > MAP_CONNECT_RETOAST_SECS);
+        st.last_map_connect_ts = Some(now);
+        fresh
+    };
+    if !should_notify {
+        return;
+    }
+    let provider = raw_provider
+        .and_then(|s| normalize_provider_opt(Some(s)))
+        .unwrap_or_else(|| inner.current_provider());
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    if let Some(cb) = cb_opt {
+        let _ = tokio::task::spawn_blocking(move || cb.on_client_connected(&provider)).await;
     }
 }
 
@@ -2933,8 +2962,11 @@ async fn handle_tab_visibility(
         closing,
         now,
     });
-    if is_owner && (interacted || focused == Some(true) || visible) {
-        notify_provider_if_switched(&inner, provider_id).await;
+    if !closing {
+        if is_owner && (interacted || focused == Some(true) || visible) {
+            notify_provider_if_switched(&inner, provider_id).await;
+        }
+        notify_map_client_connected_if_needed(&inner, provider_id).await;
     }
     let any_visible = {
         let mut tabs = inner
@@ -3704,6 +3736,7 @@ async fn handle_report_state(
         );
     }
     notify_provider_if_switched(&inner, provider_id).await;
+    notify_map_client_connected_if_needed(&inner, provider_id).await;
     if !req_map.is_empty() {
         const MAX_BROWSER_STATE_KEYS: usize = 128;
         const MAX_BROWSER_STATE_VAL_BYTES: usize = 16 * 1024;

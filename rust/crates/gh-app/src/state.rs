@@ -701,6 +701,7 @@ pub struct AppState {
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub last_bcast_active_target_sig: Mutex<String>,
+    pub last_connected_toast: Mutex<Option<(String, Instant)>>,
     pub community_download_active: std::sync::atomic::AtomicUsize,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
     pub locator: Option<Arc<MapLocator>>,
@@ -750,6 +751,46 @@ impl AppState {
     pub fn record_diag_event(&self, kind: &str, detail: &str) {
         let up = self.start_instant.elapsed().as_secs_f64();
         self.event_ring.record(up, kind, detail);
+    }
+
+    pub fn show_map_connected_toast(&self, provider_id: &str) {
+        let norm = match provider_id.trim().to_ascii_lowercase().as_str() {
+            "appsample" => "appsample",
+            "kongying" => "kongying",
+            _ => "hoyolab",
+        };
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .last_connected_toast
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((ref prev_prov, prev_ts)) = *guard
+                && prev_prov == norm
+                && now.saturating_duration_since(prev_ts).as_secs_f64() < 2.5
+            {
+                return;
+            }
+            *guard = Some((norm.to_owned(), now));
+        }
+        let provider_label = match norm {
+            "appsample" => "AppSample Map",
+            "kongying" => "Kongying Map",
+            _ => "HoYoLAB Map",
+        };
+        let title = gh_core::i18n::t("toast.map_connected.title", &[]);
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        self.hud_toast.show_toast(
+            &title,
+            provider_label,
+            gh_hud::toast::ToastKind::Success,
+            2600,
+            rect,
+        );
     }
 
     pub fn record_session_event_with<F>(&self, kind: &str, build_fields: F)
@@ -6207,6 +6248,7 @@ fn make_test_state_full(
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
+        last_connected_toast: Mutex::new(None),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(None),
         locator: None,

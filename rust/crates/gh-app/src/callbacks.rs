@@ -1513,6 +1513,11 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.broadcast_active_target_state(false);
         self.state.push_lan_snapshot(true);
+        self.state.show_map_connected_toast(provider_id);
+    }
+
+    fn on_client_connected(&self, provider_id: &str) {
+        self.state.show_map_connected_toast(provider_id);
     }
 }
 
