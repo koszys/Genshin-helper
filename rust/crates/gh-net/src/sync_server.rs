@@ -611,13 +611,14 @@ async fn notify_provider_if_switched(inner: &Arc<SyncInner>, raw_provider: Optio
 }
 
 async fn notify_map_client_connected_if_needed(inner: &Arc<SyncInner>, raw_provider: Option<&str>) {
-    const MAP_CONNECT_RETOAST_SECS: f64 = 20.0;
+    const MAP_CONNECT_RETOAST_SECS: f64 = 60.0;
     let now = Instant::now();
     let should_notify = {
         let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
-        let fresh = st
-            .last_map_connect_ts
-            .is_none_or(|prev| now.saturating_duration_since(prev).as_secs_f64() > MAP_CONNECT_RETOAST_SECS);
+        let fresh = st.active_waiters == 0
+            && st
+                .last_map_connect_ts
+                .is_none_or(|prev| now.saturating_duration_since(prev).as_secs_f64() > MAP_CONNECT_RETOAST_SECS);
         st.last_map_connect_ts = Some(now);
         fresh
     };
@@ -6312,7 +6313,14 @@ async fn handle_poll(
     State(inner): State<Arc<SyncInner>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    mark_client_poll(&inner);
+    {
+        let now = Instant::now();
+        let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+        st.last_client_poll_ts = Some(now);
+        if st.last_map_connect_ts.is_some() {
+            st.last_map_connect_ts = Some(now);
+        }
+    }
 
     let since_seq: Option<i64> = query
         .get("since")
@@ -6420,11 +6428,18 @@ async fn handle_poll(
             }
             _ = sleep => {
                 drop(_guard);
-                let current_seq = inner
-                    .poll_state
-                    .lock()
-                    .expect("poll_state lock poisoned")
-                    .event_seq;
+                let current_seq = {
+                    let now = Instant::now();
+                    let mut st = inner
+                        .poll_state
+                        .lock()
+                        .expect("poll_state lock poisoned");
+                    st.last_client_poll_ts = Some(now);
+                    if st.last_map_connect_ts.is_some() {
+                        st.last_map_connect_ts = Some(now);
+                    }
+                    st.event_seq
+                };
                 let hb = serde_json::to_value(PollEnvelope::heartbeat(current_seq))
                     .unwrap_or_else(|_| json!({"type": "HEARTBEAT", "_seq": current_seq}));
                 return json_response(StatusCode::OK, &hb);
