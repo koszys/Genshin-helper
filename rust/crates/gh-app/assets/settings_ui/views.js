@@ -343,6 +343,12 @@ window.GH_VIEWS = (() => {
             desc: "Toggles WDA_NONE vs WDA_EXCLUDEFROMCAPTURE on HUD & Radar windows.",
             checked: draft.nav_hud_capture_visible,
             onChange: (v) => patchDraft({ nav_hud_capture_visible: v })
+          }),
+          createToggleRow({
+            label: "Show Summary Above Guide Comments",
+            desc: "Display AppSample's short summary line above player tip comments in screenshot guides.",
+            checked: draft.guide_show_summary !== false,
+            onChange: (v) => patchDraft({ guide_show_summary: v })
           })
         ],
         footer: el("div", { class: "btn-row" }, [

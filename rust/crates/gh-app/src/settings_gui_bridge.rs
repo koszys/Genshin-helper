@@ -303,6 +303,7 @@ pub fn reset_config_section(state: &Arc<AppState>, section: &str) -> CoreResult<
         "hud_radar" => {
             next.nav_hud_enabled = def.nav_hud_enabled;
             next.nav_hud_capture_visible = def.nav_hud_capture_visible;
+            next.guide_show_summary = def.guide_show_summary;
             next.nav_hud_position = def.nav_hud_position;
             next.nav_hud_custom_pos = def.nav_hud_custom_pos;
             next.nav_hud_guide_zoom_mode = def.nav_hud_guide_zoom_mode;

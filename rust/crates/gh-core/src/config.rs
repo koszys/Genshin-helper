@@ -410,6 +410,8 @@ pub struct AppConfig {
     pub minimap_tracking: bool,
     pub nav_hud_enabled: bool,
     pub nav_hud_capture_visible: bool,
+    /// Show the site summary line above player comments in screenshot guides.
+    pub guide_show_summary: bool,
     pub nav_hud_position: String,
     pub nav_hud_custom_pos: Option<[f64; 2]>,
     pub nav_hud_guide_zoom_mode: String,
@@ -474,6 +476,7 @@ impl Default for AppConfig {
             minimap_tracking: true,
             nav_hud_enabled: true,
             nav_hud_capture_visible: false,
+            guide_show_summary: true,
             nav_hud_position: "under_minimap".to_owned(),
             nav_hud_custom_pos: None,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
@@ -624,6 +627,10 @@ impl AppConfig {
         cfg.nav_hud_capture_visible = parse_bool_or(
             map.get("nav_hud_capture_visible"),
             cfg.nav_hud_capture_visible,
+        );
+        cfg.guide_show_summary = parse_bool_or(
+            map.get("guide_show_summary"),
+            cfg.guide_show_summary,
         );
         cfg.nav_hud_position = parse_string_or(map.get("nav_hud_position"), &cfg.nav_hud_position);
         cfg.nav_hud_custom_pos = parse_custom_pos(map.get("nav_hud_custom_pos"));

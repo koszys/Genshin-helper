@@ -2,7 +2,7 @@
 
 use crate::state::{
     AppState, get_hotkey_field, json_f64, json_i64, json_str_trimmed, json_truthy,
-    merge_guide_into_pin,
+    merge_guide_into_pin_with_opts,
 };
 use gh_core::config::AudioCue;
 use gh_core::i18n::{get_language, t};
@@ -867,7 +867,13 @@ impl ServerCallbacks for AppServerCallbacks {
                 );
             }
             if let Some(cached) = self.state.guide_fetcher.get_cached(&pin.id, None) {
-                merge_guide_into_pin(pin, &cached);
+                let show_summary = self
+                    .state
+                    .config
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .guide_show_summary;
+                merge_guide_into_pin_with_opts(pin, &cached, show_summary);
             }
         }
 
@@ -963,7 +969,13 @@ impl ServerCallbacks for AppServerCallbacks {
             }
             if let Some(cached) = self.state.guide_fetcher.get_cached(&pin.id, None) {
                 if cached.suggestion.is_some() {
-                    merge_guide_into_pin(&mut pin, &cached);
+                    let show_summary = self
+                        .state
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .guide_show_summary;
+                    merge_guide_into_pin_with_opts(&mut pin, &cached, show_summary);
                 } else {
                     if !cached.description.is_empty() && pin.description.is_empty() {
                         pin.description = cached.description;

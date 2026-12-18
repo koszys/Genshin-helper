@@ -107,12 +107,28 @@ pub fn is_replay_dispatchable_hotkey(action: &str) -> bool {
     REPLAY_DISPATCHABLE_HOTKEYS.contains(&action)
 }
 
-/// Copies a loaded guide onto its pin. A community suggestion replaces the pin's text and image
-/// outright (stepping to the next suggestion must swap them); other guides only fill gaps, so
-/// the image the map sent is kept.
-pub fn merge_guide_into_pin(pin: &mut NavPin, guide: &PinGuide) {
+/// Formats a guide description, optionally stripping the summary line above a quoted player comment.
+pub fn format_guide_description(desc: &str, is_suggestion: bool, show_summary: bool) -> String {
+    if show_summary || !is_suggestion {
+        return desc.to_owned();
+    }
+    if let Some((_summary, rest)) = desc.split_once('\n') {
+        let trimmed = rest.trim();
+        if let Some(inner) = trimmed
+            .strip_prefix('\u{201C}')
+            .and_then(|s| s.strip_suffix('\u{201D}'))
+        {
+            return inner.to_owned();
+        }
+        return trimmed.to_owned();
+    }
+    desc.to_owned()
+}
+
+/// Copies a loaded guide onto its pin, honoring `show_summary` for community suggestions.
+pub fn merge_guide_into_pin_with_opts(pin: &mut NavPin, guide: &PinGuide, show_summary: bool) {
     if guide.suggestion.is_some() {
-        pin.description = guide.description.clone();
+        pin.description = format_guide_description(&guide.description, true, show_summary);
         pin.image_url = guide.image_url.clone();
         return;
     }
@@ -122,6 +138,13 @@ pub fn merge_guide_into_pin(pin: &mut NavPin, guide: &PinGuide) {
     if !guide.image_url.is_empty() && pin.image_url.is_empty() {
         pin.image_url = guide.image_url.clone();
     }
+}
+
+/// Copies a loaded guide onto its pin. A community suggestion replaces the pin's text and image
+/// outright (stepping to the next suggestion must swap them); other guides only fill gaps, so
+/// the image the map sent is kept.
+pub fn merge_guide_into_pin(pin: &mut NavPin, guide: &PinGuide) {
+    merge_guide_into_pin_with_opts(pin, guide, true);
 }
 
 /// Toast title, detail, kind and chime for a finished diagnostic capture (`handle_debug_action`).
@@ -3688,7 +3711,12 @@ impl AppState {
                     pin.description = guide.description.clone();
                     pin.image_url = guide.image_url.clone();
                 } else {
-                    merge_guide_into_pin(pin, guide);
+                    let show_summary = self
+                        .config
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .guide_show_summary;
+                    merge_guide_into_pin_with_opts(pin, guide, show_summary);
                 }
             }
             nav.current_target().map(|p| p.id.clone())
