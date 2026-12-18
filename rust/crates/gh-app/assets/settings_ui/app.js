@@ -118,6 +118,7 @@
         on: {
           click: () => {
             state.activeTab = tab.id;
+            dom.mainScroll.scrollTop = 0;
             renderSidebar();
             renderActiveView();
           }
@@ -140,6 +141,7 @@
     if (!state.snapshot || !state.draft) return;
     const renderer = views[state.activeTab];
     if (!renderer) return;
+    const prevScrollTop = dom.mainScroll.scrollTop;
     clear(dom.mainScroll);
     const nodes = renderer({
       draft: state.draft,
@@ -244,6 +246,7 @@
     for (const node of nodes) {
       if (node) dom.mainScroll.appendChild(node);
     }
+    dom.mainScroll.scrollTop = prevScrollTop;
   }
 
   function applySnapshot(snap, preserveDraftIfDirty = false) {
