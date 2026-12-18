@@ -2,7 +2,7 @@
 window.GH_VIEWS = (() => {
   const {
     el, createViewHeader, createCard, createToggleRow,
-    createSelectRow, createNumberRow, createSliderRow, createHotkeyRow
+    createSelectRow, createNumberRow, createSliderRow, createHotkeyRow, createGamepadRow
   } = window.GH_COMPONENTS;
 
   const HOTKEY_LABELS = {
@@ -23,9 +23,115 @@ window.GH_VIEWS = (() => {
     debug: ["Save Diagnostic Snapshot", "Captures a troubleshooting bundle to diagnostics/"]
   };
 
-  function renderGeneral(ctx) {
-    const { draft, patchDraft, snapshot, onResetSection } = ctx;
+  function createResetAllBar(ctx) {
     const t = (k) => window.GH_UI_I18N.t(k);
+    if (!ctx.confirmResetAll) return null;
+    return el("div", { class: "confirm-bar" }, [
+      el("span", { class: "confirm-bar-text", text: t("qol.reset_confirm") }),
+      el("div", { class: "header-controls" }, [
+        el("button", {
+          type: "button",
+          class: "btn btn--sm",
+          text: t("btn.cancel"),
+          on: { click: () => ctx.setConfirmResetAll(false) }
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn--sm btn--danger",
+          text: t("btn.confirm_reset"),
+          on: {
+            click: () => {
+              ctx.setConfirmResetAll(false);
+              ctx.onResetSection("all");
+            }
+          }
+        })
+      ])
+    ]);
+  }
+
+  function createActiveBindingsCard(ctx) {
+    const { draft, snapshot, patchDraft } = ctx;
+    const t = (k) => window.GH_UI_I18N.t(k);
+    const activeSrc = snapshot.active_input_source || "keyboard";
+    const gpEnabled = Boolean(draft.gamepad && draft.gamepad.enabled);
+    const gpDisplays = (snapshot.gamepad_status && snapshot.gamepad_status.display_bindings) || {};
+    const gpRaw = (draft.gamepad && draft.gamepad.bindings) || {};
+    const kbDisplays = snapshot.hotkey_displays || {};
+
+    const srcBadgeText = activeSrc === "both"
+      ? t("qol.input_both")
+      : activeSrc === "controller"
+        ? t("qol.input_gp")
+        : t("qol.input_kb");
+    const srcBadgeClass = activeSrc === "controller"
+      ? "badge-pill badge-pill--gold"
+      : activeSrc === "both"
+        ? "badge-pill badge-pill--cyan"
+        : "badge-pill badge-pill--ok";
+
+    const actions = snapshot.hotkey_actions || Object.keys(HOTKEY_LABELS);
+    const headerRow = el("div", { class: "bindings-row bindings-row--head" }, [
+      el("span", { text: "Action" }),
+      el("span", { text: "Keyboard" }),
+      el("span", { text: "Controller" }),
+      el("span", { text: "Active HUD" })
+    ]);
+
+    const rows = [
+      createSelectRow({
+        label: t("qol.hud_binding_mode"),
+        desc: t("qol.hud_binding_desc"),
+        value: draft.nav_hud_binding_mode || "auto",
+        options: [
+          { value: "auto", label: "Auto (Follow Active Device)" },
+          { value: "keyboard", label: "Keyboard Only" },
+          { value: "controller", label: "Controller Only" },
+          { value: "both", label: "Show Both (KB / Controller)" }
+        ],
+        onChange: (v) => patchDraft({ nav_hud_binding_mode: v })
+      }),
+      el("div", { class: "bindings-table", style: "margin-top: 10px;" }, [
+        headerRow,
+        ...actions.map((act) => {
+          const [lbl] = HOTKEY_LABELS[act] || [act];
+          const kbText = kbDisplays[act] || draft[`hotkey_${act}`] || "-";
+          const rawGp = String(gpRaw[act] || "").trim();
+          const gpText = gpEnabled && rawGp ? (gpDisplays[act] || rawGp) : "—";
+          const kbActive = activeSrc === "keyboard" || activeSrc === "both" || (activeSrc === "controller" && (!gpEnabled || !rawGp));
+          const gpActive = gpEnabled && Boolean(rawGp) && (activeSrc === "controller" || activeSrc === "both");
+          const effectiveText = activeSrc === "both" && gpActive
+            ? `${kbText} / ${gpText}`
+            : gpActive
+              ? gpText
+              : kbText;
+          return el("div", { class: "bindings-row" }, [
+            el("span", { text: lbl }),
+            el("span", { class: `binding-chip${kbActive ? " is-active" : ""}`, text: kbText }),
+            el("span", { class: `binding-chip${gpActive ? " is-active" : ""}`, text: gpText }),
+            el("span", { class: "setting-desc", text: effectiveText })
+          ]);
+        })
+      ])
+    ];
+
+    return createCard({
+      title: t("qol.active_bindings"),
+      subtitle: "Shows live Keyboard vs Controller bindings used by Mini-HUD hints right now.",
+      badge: el("span", { class: srcBadgeClass, text: srcBadgeText }),
+      rows
+    });
+  }
+
+  function renderGeneral(ctx) {
+    const { draft, patchDraft, snapshot, onResetSection, onQuickAction } = ctx;
+    const t = (k) => window.GH_UI_I18N.t(k);
+    const mapSt = snapshot.map_status || {};
+    const mapSummary = mapSt.has_active_client
+      ? `${String(mapSt.active_provider || "hoyolab").toUpperCase()} active${mapSt.active_target_name ? ` · Target: ${mapSt.active_target_name}` : ""}`
+      : "No map browser tab connected right now";
+    const radarActive = Boolean(draft.radar_enabled);
+
     return [
       createViewHeader(t("nav.general"), "Synchronization, map overlays, routing automation, and network ports.", [
         el("button", {
@@ -38,9 +144,38 @@ window.GH_VIEWS = (() => {
           type: "button",
           class: "btn btn--sm btn--danger",
           text: t("btn.reset_all"),
-          on: { click: () => onResetSection("all") }
+          on: { click: () => ctx.setConfirmResetAll(true) }
         })
       ]),
+      createResetAllBar(ctx),
+      createCard({
+        title: t("qol.quick_actions"),
+        subtitle: mapSummary,
+        badge: el("span", {
+          class: `badge-pill ${mapSt.has_active_client ? "badge-pill--ok" : "badge-pill--warn"}`,
+          text: mapSt.has_active_client ? "Map Connected" : "Waiting Map"
+        }),
+        footer: el("div", { class: "btn-row" }, [
+          el("button", {
+            type: "button",
+            class: "btn btn--sm",
+            text: t("qol.focus_map"),
+            on: { click: () => onQuickAction("focus_map") }
+          }),
+          el("button", {
+            type: "button",
+            class: `btn btn--sm${radarActive ? " btn--primary" : ""}`,
+            text: t("qol.toggle_radar"),
+            on: { click: () => onQuickAction("toggle_radar") }
+          }),
+          el("button", {
+            type: "button",
+            class: "btn btn--sm",
+            text: t("qol.edit_layout"),
+            on: { click: () => onQuickAction("toggle_edit_layout") }
+          })
+        ])
+      }),
       createCard({
         title: "Core Tracking & Localization",
         subtitle: "Instant hot-reload applied across HUD, Tray, and Web Map.",
@@ -139,7 +274,8 @@ window.GH_VIEWS = (() => {
             onChange: (v) => patchDraft({ lan_companion_port: Math.round(v) })
           })
         ]
-      })
+      }),
+      createActiveBindingsCard(ctx)
     ];
   }
 
@@ -187,6 +323,18 @@ window.GH_VIEWS = (() => {
               { value: "large", label: "Large Only" }
             ],
             onChange: (v) => patchDraft({ nav_hud_guide_zoom_mode: v })
+          }),
+          createSelectRow({
+            label: t("qol.hud_binding_mode"),
+            desc: t("qol.hud_binding_desc"),
+            value: draft.nav_hud_binding_mode || "auto",
+            options: [
+              { value: "auto", label: "Auto (Follow Active Device)" },
+              { value: "keyboard", label: "Keyboard Only" },
+              { value: "controller", label: "Controller Only" },
+              { value: "both", label: "Show Both (KB / Controller)" }
+            ],
+            onChange: (v) => patchDraft({ nav_hud_binding_mode: v })
           }),
           createToggleRow({
             label: "Visible in Screenshots / OBS Capture",
@@ -345,24 +493,48 @@ window.GH_VIEWS = (() => {
             label: "Map Sync Chimes",
             desc: "Opening Map (M) sync confirmation.",
             checked: cues.map_sync,
+            extraControl: el("button", {
+              type: "button",
+              class: "btn btn--sm",
+              text: t("btn.test_chime"),
+              on: { click: () => onTestAudio(draft.audio_volume, "info") }
+            }),
             onChange: (v) => patchCue("map_sync", v)
           }),
           createToggleRow({
             label: "Pin Mark & Undo Chimes",
             desc: "Marking pins done or undoing marks.",
             checked: cues.pin_mark,
+            extraControl: el("button", {
+              type: "button",
+              class: "btn btn--sm",
+              text: t("btn.test_chime"),
+              on: { click: () => onTestAudio(draft.audio_volume, "success") }
+            }),
             onChange: (v) => patchCue("pin_mark", v)
           }),
           createToggleRow({
             label: "Navigation & Overlay Chimes",
             desc: "Target lock, route advances, HUD/Radar toggles.",
             checked: cues.nav,
+            extraControl: el("button", {
+              type: "button",
+              class: "btn btn--sm",
+              text: t("btn.test_chime"),
+              on: { click: () => onTestAudio(draft.audio_volume, "info") }
+            }),
             onChange: (v) => patchCue("nav", v)
           }),
           createToggleRow({
             label: "Alerts & Diagnostics",
             desc: "Warnings, errors, and Alt+F12 diagnostic capture.",
             checked: cues.alerts,
+            extraControl: el("button", {
+              type: "button",
+              class: "btn btn--sm",
+              text: t("btn.test_chime"),
+              on: { click: () => onTestAudio(draft.audio_volume, "warning") }
+            }),
             onChange: (v) => patchCue("alerts", v)
           })
         ]
@@ -380,35 +552,45 @@ window.GH_VIEWS = (() => {
   }
 
   function renderGamepad(ctx) {
-    const { draft, patchDraft, snapshot, onResetSection, onRefreshSnapshot, onActivateSafeGamepadPreset } = ctx;
+    const {
+      draft, patchDraft, snapshot, gamepadRecord, gamepadConflictsPreview,
+      onResetSection, onRefreshSnapshot, onActivateSafeGamepadPreset,
+      onStartGamepadRecord, onCancelGamepadRecord, onCheckGamepadConflicts
+    } = ctx;
     const t = (k, v) => window.GH_UI_I18N.t(k, v);
     const gp = draft.gamepad || {};
     const gpStatus = snapshot.gamepad_status || {};
     const bindings = gp.bindings || {};
     const controllers = Array.isArray(gpStatus.connected_controllers) ? gpStatus.connected_controllers : [];
+    const conflictSource = gamepadConflictsPreview || snapshot.gamepad_conflicts || {};
+    const gpConflictActions = conflictSource.actions || {};
 
-    const patchGp = (sub) => patchDraft({ gamepad: { ...gp, ...sub, user_configured: true } });
+    const patchGp = (sub) => {
+      const nextGp = { ...gp, ...sub, user_configured: true };
+      patchDraft({ gamepad: nextGp });
+      if (sub.bindings || sub.glyph_style) {
+        onCheckGamepadConflicts(nextGp.bindings || bindings, nextGp.glyph_style || gp.glyph_style || "auto");
+      }
+    };
     const patchBinding = (act, val) => patchGp({ bindings: { ...bindings, [act]: val.trim().toLowerCase() } });
 
     const bindingRows = Object.keys(HOTKEY_LABELS).map((act) => {
-      const [lbl] = HOTKEY_LABELS[act];
-      const input = el("input", {
-        class: "input",
-        style: "width: 170px; font-family: var(--font-mono);",
+      const [lbl, desc] = HOTKEY_LABELS[act];
+      const recActive = Boolean(gamepadRecord && gamepadRecord.state === "listening" && gamepadRecord.action === act);
+      const liveDisp = recActive ? (gamepadRecord.live_display || gamepadRecord.live_combo || "") : "";
+      const analysis = gpConflictActions[act] || {};
+      return createGamepadRow({
+        label: lbl,
+        desc,
         value: bindings[act] || "",
-        placeholder: "e.g. r3+dpad_left",
-        on: { change: (e) => patchBinding(act, e.target.value) }
+        displayName: (gpStatus.display_bindings && gpStatus.display_bindings[act]) || "",
+        isRecording: recActive,
+        liveDisplay: liveDisp,
+        conflicts: Array.isArray(analysis.conflicts) ? analysis.conflicts : [],
+        onStartRecord: () => onStartGamepadRecord(act),
+        onCancelRecord: () => onCancelGamepadRecord(),
+        onClear: () => patchBinding(act, "")
       });
-      return el("div", { class: "setting-row" }, [
-        el("div", { class: "setting-info" }, [
-          el("div", { class: "setting-label", text: lbl }),
-          el("div", {
-            class: "setting-desc",
-            text: (gpStatus.display_bindings && gpStatus.display_bindings[act]) || "Unbound"
-          })
-        ]),
-        el("div", { class: "setting-control" }, [input])
-      ]);
     });
 
     const controllerNames = controllers.map(formatControllerLabel);
@@ -489,7 +671,7 @@ window.GH_VIEWS = (() => {
       }),
       createCard({
         title: "Controller Combo Bindings",
-        subtitle: "Use tokens like lb+a, r3+dpad_left, view+menu (leave empty to unbind).",
+        subtitle: "Click a pill and hold a controller chord (e.g. R3 + X) to capture it automatically.",
         rows: bindingRows
       })
     ];
@@ -711,7 +893,14 @@ window.GH_VIEWS = (() => {
             text: t("btn.repo_build"),
             disabled: repoBusy,
             on: { click: () => onRepoAction({ action: "build_exe" }) }
-          })
+          }),
+          snapshot.installed_exe_present ? el("button", {
+            type: "button",
+            class: "btn",
+            text: t("btn.repo_deploy"),
+            disabled: repoBusy || !snapshot.dist_exe_ready,
+            on: { click: () => onRepoAction({ action: "deploy_installed" }) }
+          }) : null
         ])
       });
     }
@@ -785,7 +974,7 @@ window.GH_VIEWS = (() => {
       createCard({
         title: "Raw config.json Inspector",
         subtitle: "Edit JSON directly and validate through AppConfig normalization.",
-        rows: [jsonArea],
+        rows: [jsonArea, createResetAllBar(ctx)],
         footer: el("div", { class: "btn-row" }, [
           el("button", {
             type: "button",
@@ -797,7 +986,7 @@ window.GH_VIEWS = (() => {
             type: "button",
             class: "btn btn--danger",
             text: t("btn.reset_all"),
-            on: { click: () => onResetSection("all") }
+            on: { click: () => ctx.setConfirmResetAll(true) }
           })
         ])
       })

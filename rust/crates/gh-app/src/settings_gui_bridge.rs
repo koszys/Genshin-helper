@@ -58,6 +58,16 @@ pub fn handle_bridge_request(state: &Arc<AppState>, raw_json: &str) -> Value {
             commit_and_apply_config(state, &old_cfg, next)
         }
         "check_hotkey_conflicts" => check_hotkey_conflicts_preview(state, &payload),
+        "gamepad_record" => {
+            let mode = payload
+                .get("mode")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_else(|| "poll".to_owned());
+            state.handle_gamepad_record(&mode, &payload)
+        }
+        "check_gamepad_conflicts" => state.check_gamepad_conflicts(&payload),
+        "quick_action" => handle_quick_action(state, &payload),
         "test_audio" => test_audio_preview(state, &payload),
         "app_update" => state.handle_app_update_command(&payload),
         "repo_sync" => handle_repo_sync(state, &payload),
@@ -138,6 +148,24 @@ pub fn build_snapshot(state: &Arc<AppState>) -> Value {
     let hotkey_conflicts = conflict_advisor
         .check_conflicts(&json!({}))
         .unwrap_or_else(|_| json!({ "actions": {} }));
+    let gamepad_conflicts = state
+        .check_gamepad_conflicts(&json!({}))
+        .unwrap_or_else(|_| json!({ "actions": {} }));
+    let (hud_mark, hud_guide, hud_layout, hud_guide_next) = state.resolve_nav_hud_labels();
+    let active_target_name = state
+        .nav_controller
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .current_target()
+        .map(|p| p.name.clone());
+    let dist_exe_ready = detect_git_repo_root(state).is_some_and(|r| {
+        r.join("dist")
+            .join("GenshinHelper")
+            .join("GenshinHelper.exe")
+            .is_file()
+    });
+    let installed_exe_present =
+        Path::new(r"C:\Program Files\Genshin Helper\GenshinHelper.exe").is_file();
 
     let config_val = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
     let runtime_mode = match state.paths.mode {
@@ -159,9 +187,25 @@ pub fn build_snapshot(state: &Arc<AppState>) -> Value {
         "uipi_mismatch": uipi_mismatch,
         "uipi_status": uipi_status,
         "lan_companion_running": state.lan_companion.is_running(),
+        "map_status": {
+            "active_provider": state.server.active_provider(),
+            "has_active_client": state.server.has_active_client(10.0),
+            "tab_visible": state.server.any_map_tab_visible(),
+            "active_target_name": active_target_name,
+        },
+        "active_input_source": state.resolved_input_mode_label(),
+        "resolved_hud_labels": {
+            "nav_mark": hud_mark,
+            "nav_guide": hud_guide,
+            "nav_layout": hud_layout,
+            "nav_guide_next": hud_guide_next,
+        },
+        "dist_exe_ready": dist_exe_ready,
+        "installed_exe_present": installed_exe_present,
         "hotkey_actions": HOTKEY_ACTIONS,
         "hotkey_displays": hotkey_displays,
         "hotkey_conflicts": hotkey_conflicts,
+        "gamepad_conflicts": gamepad_conflicts,
         "gamepad_status": state.gamepad_status_json(),
         "app_update": state.updater.snapshot_json(&cfg.app_update_mode),
         "repo_sync": read_repo_status(state),
@@ -252,6 +296,7 @@ pub fn reset_config_section(state: &Arc<AppState>, section: &str) -> CoreResult<
             next.nav_hud_position = def.nav_hud_position;
             next.nav_hud_custom_pos = def.nav_hud_custom_pos;
             next.nav_hud_guide_zoom_mode = def.nav_hud_guide_zoom_mode;
+            next.nav_hud_binding_mode = def.nav_hud_binding_mode;
             next.mmap_overlay_mode = def.mmap_overlay_mode;
             next.radar_enabled = def.radar_enabled;
             next.radar_rect = def.radar_rect;
@@ -540,6 +585,7 @@ fn handle_repo_sync(state: &AppState, payload: &Value) -> CoreResult<Value> {
             Ok(status)
         }
         "build_exe" => run_repo_exe_build(&repo_root),
+        "deploy_installed" => deploy_dist_to_program_files(&repo_root),
         other => Err(CoreError::InvalidArgument(format!(
             "Unknown repo_sync action: {other}"
         ))),
@@ -613,6 +659,86 @@ fn run_repo_exe_build(repo_root: &Path) -> CoreResult<Value> {
         "built": true,
         "log": combined.trim(),
     }))
+}
+
+fn deploy_dist_to_program_files(repo_root: &Path) -> CoreResult<Value> {
+    let dist_dir = repo_root.join("dist").join("GenshinHelper");
+    let src_app = dist_dir.join("GenshinHelper.exe");
+    let src_host = dist_dir.join("GenshinHelperHost.exe");
+    if !src_app.is_file() || !src_host.is_file() {
+        return Err(CoreError::InvalidArgument(
+            "Build Release EXE first (dist/GenshinHelper/GenshinHelper.exe not found).".to_owned(),
+        ));
+    }
+    let install_dir = Path::new(r"C:\Program Files\Genshin Helper");
+    if !install_dir.join("GenshinHelper.exe").is_file() {
+        return Err(CoreError::InvalidArgument(
+            "Installed GenshinHelper.exe not found in C:\\Program Files\\Genshin Helper."
+                .to_owned(),
+        ));
+    }
+    let shell_bin = if Command::new("pwsh").arg("-Version").output().is_ok() {
+        "pwsh"
+    } else {
+        "powershell.exe"
+    };
+    let ps_quote = |p: &Path| p.to_string_lossy().replace('\'', "''");
+    let elevated_cmd = format!(
+        "Get-Process -Name 'GenshinHelper*' -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -and $_.Path -like 'C:\\Program Files\\Genshin Helper\\*' }} | Stop-Process -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400; Copy-Item -LiteralPath '{}' -Destination 'C:\\Program Files\\Genshin Helper\\GenshinHelper.exe' -Force; Copy-Item -LiteralPath '{}' -Destination 'C:\\Program Files\\Genshin Helper\\GenshinHelperHost.exe' -Force",
+        ps_quote(&src_app),
+        ps_quote(&src_host),
+    );
+    let escaped_inner = elevated_cmd.replace('\'', "''");
+    let wrapper = format!(
+        "$p = Start-Process '{shell_bin}' -Verb RunAs -Wait -PassThru -ArgumentList @('-NoProfile','-Command','{escaped_inner}'); exit $p.ExitCode"
+    );
+    let status = Command::new(shell_bin)
+        .args(["-NoProfile", "-Command", &wrapper])
+        .status()
+        .map_err(|e| CoreError::Sync(format!("Failed to launch UAC deploy helper: {e}")))?;
+    if !status.success() {
+        return Err(CoreError::Sync(format!(
+            "UAC copy cancelled or exited with code {:?}",
+            status.code()
+        )));
+    }
+    Ok(json!({
+        "deployed": true,
+        "target_dir": install_dir.to_string_lossy(),
+    }))
+}
+
+fn handle_quick_action(state: &Arc<AppState>, payload: &Value) -> CoreResult<Value> {
+    let action = payload
+        .get("action")
+        .and_then(Value::as_str)
+        .map(|s| s.trim().to_ascii_lowercase())
+        .unwrap_or_default();
+    match action.as_str() {
+        "focus_map" => {
+            let prov = state.server.active_provider();
+            state.server.broadcast(
+                json!({
+                    "type": "FOCUS_MAP_TAB",
+                    "target_provider": prov,
+                }),
+                false,
+                false,
+            );
+            Ok(json!({ "ok": true, "snapshot": build_snapshot(state) }))
+        }
+        "toggle_radar" => {
+            state.handle_radar_toggle_hotkey();
+            Ok(json!({ "ok": true, "snapshot": build_snapshot(state) }))
+        }
+        "toggle_edit_layout" => {
+            state.handle_nav_layout_hotkey();
+            Ok(json!({ "ok": true, "snapshot": build_snapshot(state) }))
+        }
+        other => Err(CoreError::InvalidArgument(format!(
+            "Unknown quick_action: {other}"
+        ))),
+    }
 }
 
 fn open_allowlisted_folder(state: &AppState, target: &str) -> CoreResult<Value> {
@@ -946,6 +1072,46 @@ mod tests {
         );
         assert_eq!(r_all["ok"], true);
         assert_eq!(*state.config.read().unwrap(), def);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn snapshot_exposes_map_status_gamepad_conflicts_and_quick_actions_work() {
+        let root = temp_root("qol_bridge");
+        let state = make_test_state(&root);
+
+        let snap = handle_bridge_request(&state, r#"{"id": 14, "cmd": "get_snapshot", "payload": {}}"#);
+        assert_eq!(snap["ok"], true);
+        assert_eq!(snap["data"]["map_status"]["active_provider"], "hoyolab");
+        assert!(snap["data"]["resolved_hud_labels"]["nav_mark"].is_string());
+        assert!(snap["data"]["gamepad_conflicts"]["actions"].is_object());
+        assert!(snap["data"]["active_input_source"].is_string());
+
+        let rec = handle_bridge_request(
+            &state,
+            r#"{"id": 15, "cmd": "gamepad_record", "payload": {"mode": "start", "action": "nav_mark"}}"#,
+        );
+        assert_eq!(rec["ok"], true);
+        assert_eq!(rec["data"]["record"]["state"], "listening");
+        let rec_cancel = handle_bridge_request(
+            &state,
+            r#"{"id": 16, "cmd": "gamepad_record", "payload": {"mode": "cancel"}}"#,
+        );
+        assert_eq!(rec_cancel["ok"], true);
+        assert_eq!(rec_cancel["data"]["record"]["state"], "cancelled");
+
+        let qa = handle_bridge_request(
+            &state,
+            r#"{"id": 17, "cmd": "quick_action", "payload": {"action": "focus_map"}}"#,
+        );
+        assert_eq!(qa["ok"], true);
+
+        let bad_qa = handle_bridge_request(
+            &state,
+            r#"{"id": 18, "cmd": "quick_action", "payload": {"action": "bogus"}}"#,
+        );
+        assert_eq!(bad_qa["ok"], false);
 
         let _ = std::fs::remove_dir_all(&root);
     }

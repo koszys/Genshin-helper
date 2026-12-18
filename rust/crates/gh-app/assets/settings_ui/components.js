@@ -97,7 +97,7 @@ window.GH_COMPONENTS = (() => {
     ]);
   }
 
-  function createToggleRow({ label, desc, checked, onChange }) {
+  function createToggleRow({ label, desc, checked, extraControl = null, onChange }) {
     const input = el("input", {
       type: "checkbox",
       checked: Boolean(checked),
@@ -114,7 +114,7 @@ window.GH_COMPONENTS = (() => {
         el("div", { class: "setting-label", text: label }),
         desc ? el("div", { class: "setting-desc", text: desc }) : null
       ]),
-      el("div", { class: "setting-control" }, [sw])
+      el("div", { class: "setting-control" }, [extraControl, sw])
     ]);
   }
 
@@ -306,6 +306,65 @@ window.GH_COMPONENTS = (() => {
     ]);
   }
 
+  function createGamepadRow({
+    label,
+    desc,
+    value,
+    displayName,
+    isRecording = false,
+    liveDisplay = "",
+    conflicts = [],
+    onStartRecord,
+    onCancelRecord,
+    onClear
+  }) {
+    const t = (k) => window.GH_UI_I18N.t(k);
+    const hasErr = conflicts.some((c) => c.severity === "error");
+    const pillText = isRecording
+      ? (liveDisplay || t("gp.press_chord"))
+      : (displayName || value || "Unbound");
+    const pill = el("button", {
+      type: "button",
+      class: `hotkey-pill${isRecording ? " is-recording" : ""}${hasErr ? " has-error" : ""}`,
+      text: pillText,
+      on: {
+        click: () => {
+          if (isRecording) onCancelRecord();
+          else onStartRecord();
+        }
+      }
+    });
+    const clearBtn = value
+      ? el("button", {
+          type: "button",
+          class: "btn btn--icon-clear",
+          text: "×",
+          title: "Clear binding",
+          on: { click: () => onClear() }
+        })
+      : null;
+
+    const conflictNodes = conflicts.map((c) => {
+      const sev = c.severity === "error" ? "error" : c.severity === "info" ? "info" : "warning";
+      return el("div", {
+        class: `conflict-tag conflict-tag--${sev}`,
+        text: c.message || c.code || sev
+      });
+    });
+
+    return el("div", { class: "setting-row" }, [
+      el("div", { class: "setting-info" }, [
+        el("div", { class: "setting-label", text: label }),
+        desc ? el("div", { class: "setting-desc", text: desc }) : null,
+        conflictNodes.length ? el("div", { class: "conflict-list" }, conflictNodes) : null
+      ]),
+      el("div", { class: "setting-control" }, [
+        value ? el("code", { class: "ver-code", text: value }) : null,
+        el("div", { class: "gp-pill-wrap" }, [pill, clearBtn])
+      ])
+    ]);
+  }
+
   return {
     invoke,
     onPush,
@@ -317,6 +376,7 @@ window.GH_COMPONENTS = (() => {
     createSelectRow,
     createNumberRow,
     createSliderRow,
-    createHotkeyRow
+    createHotkeyRow,
+    createGamepadRow
   };
 })();

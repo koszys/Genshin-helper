@@ -10,6 +10,10 @@
     draft: null,
     dirty: false,
     conflictsPreview: null,
+    gamepadConflictsPreview: null,
+    gamepadRecord: null,
+    confirmResetAll: false,
+    searchQuery: "",
     repoFetchResult: null,
     repoRemote: "upstream",
     repoBusy: false,
@@ -18,13 +22,17 @@
     toastKind: ""
   };
 
+  let gamepadRecordTimer = null;
+
   const dom = {
     title: document.getElementById("hdr-title"),
     subtitle: document.getElementById("hdr-subtitle"),
     verBadge: document.getElementById("hdr-version"),
     modeBadge: document.getElementById("hdr-mode"),
+    mapPill: document.getElementById("hdr-map-pill"),
     enginePill: document.getElementById("hdr-engine-pill"),
     engineToggle: document.getElementById("btn-engine-toggle"),
+    sidebarSearch: document.getElementById("sidebar-search"),
     sidebarNav: document.getElementById("sidebar-nav"),
     sidebarMeta: document.getElementById("sidebar-meta"),
     uipiAlert: document.getElementById("uipi-alert"),
@@ -86,6 +94,23 @@
     dom.enginePill.textContent = active ? i18n.t("status.active") : i18n.t("status.standby");
     dom.engineToggle.textContent = active ? i18n.t("status.toggle_on") : i18n.t("status.toggle_off");
 
+    if (dom.mapPill) {
+      const ms = state.snapshot.map_status || {};
+      const provName = ms.active_provider === "appsample"
+        ? "AppSample"
+        : ms.active_provider === "kongying"
+          ? "Kongying"
+          : "HoYoLAB";
+      dom.mapPill.className = `badge-pill ${ms.has_active_client ? "badge-pill--ok" : "badge-pill--warn"}`;
+      dom.mapPill.textContent = ms.has_active_client
+        ? i18n.t("qol.map_connected", { prov: provName })
+        : i18n.t("qol.map_offline");
+      dom.mapPill.title = ms.active_target_name ? `Target: ${ms.active_target_name}` : "";
+    }
+    if (dom.sidebarSearch) {
+      dom.sidebarSearch.placeholder = i18n.t("qol.search_placeholder");
+    }
+
     if (state.snapshot.uipi_mismatch) {
       dom.uipiAlert.hidden = false;
       clear(dom.uipiAlert);
@@ -117,6 +142,8 @@
         class: `nav-item${state.activeTab === tab.id ? " is-active" : ""}`,
         on: {
           click: () => {
+            stopGamepadPolling();
+            state.confirmResetAll = false;
             state.activeTab = tab.id;
             dom.mainScroll.scrollTop = 0;
             renderSidebar();
@@ -137,6 +164,32 @@
     }
   }
 
+  function stopGamepadPolling() {
+    if (gamepadRecordTimer) {
+      clearInterval(gamepadRecordTimer);
+      gamepadRecordTimer = null;
+    }
+  }
+
+  function applySearchHighlight() {
+    const q = (state.searchQuery || "").trim().toLowerCase();
+    const rows = dom.mainScroll.querySelectorAll(".setting-row");
+    for (const row of rows) {
+      if (!q) {
+        row.classList.remove("is-search-match", "is-search-dimmed");
+        continue;
+      }
+      const txt = (row.textContent || "").toLowerCase();
+      if (txt.includes(q)) {
+        row.classList.add("is-search-match");
+        row.classList.remove("is-search-dimmed");
+      } else {
+        row.classList.remove("is-search-match");
+        row.classList.add("is-search-dimmed");
+      }
+    }
+  }
+
   function renderActiveView() {
     if (!state.snapshot || !state.draft) return;
     const renderer = views[state.activeTab];
@@ -147,6 +200,13 @@
       draft: state.draft,
       snapshot: state.snapshot,
       conflictsPreview: state.conflictsPreview || state.snapshot.hotkey_conflicts,
+      gamepadConflictsPreview: state.gamepadConflictsPreview || state.snapshot.gamepad_conflicts,
+      gamepadRecord: state.gamepadRecord,
+      confirmResetAll: state.confirmResetAll,
+      setConfirmResetAll: (val) => {
+        state.confirmResetAll = Boolean(val);
+        renderActiveView();
+      },
       repoFetchResult: state.repoFetchResult,
       repoRemote: state.repoRemote,
       repoBusy: state.repoBusy,
@@ -173,10 +233,80 @@
           renderActiveView();
         } catch (_) {}
       },
+      onCheckGamepadConflicts: async (bindings, glyphStyle) => {
+        try {
+          const res = await invoke("check_gamepad_conflicts", {
+            bindings,
+            glyph_style: glyphStyle,
+            lang: state.snapshot.resolved_language
+          });
+          state.gamepadConflictsPreview = res;
+          renderActiveView();
+        } catch (_) {}
+      },
+      onStartGamepadRecord: async (action) => {
+        stopGamepadPolling();
+        try {
+          const startRes = await invoke("gamepad_record", { mode: "start", action });
+          state.gamepadRecord = startRes.record;
+          renderActiveView();
+          gamepadRecordTimer = setInterval(async () => {
+            try {
+              const pollRes = await invoke("gamepad_record", { mode: "poll" });
+              const rec = pollRes.record || {};
+              state.gamepadRecord = rec;
+              if (rec.state === "captured" && rec.combo) {
+                stopGamepadPolling();
+                state.gamepadRecord = null;
+                const gp = state.draft.gamepad || {};
+                const nextBindings = { ...(gp.bindings || {}), [action]: rec.combo };
+                patchDraft({ gamepad: { ...gp, enabled: true, user_configured: true, bindings: nextBindings } });
+                const conf = await invoke("check_gamepad_conflicts", {
+                  bindings: nextBindings,
+                  glyph_style: gp.glyph_style || "auto",
+                  lang: state.snapshot.resolved_language
+                }).catch(() => null);
+                if (conf) {
+                  state.gamepadConflictsPreview = conf;
+                  renderActiveView();
+                }
+                return;
+              }
+              if (rec.state !== "listening") {
+                stopGamepadPolling();
+                state.gamepadRecord = null;
+              }
+              renderActiveView();
+            } catch (_) {
+              stopGamepadPolling();
+              state.gamepadRecord = null;
+              renderActiveView();
+            }
+          }, 120);
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onCancelGamepadRecord: async () => {
+        stopGamepadPolling();
+        state.gamepadRecord = null;
+        try { await invoke("gamepad_record", { mode: "cancel" }); } catch (_) {}
+        renderActiveView();
+      },
+      onQuickAction: async (action) => {
+        try {
+          const res = await invoke("quick_action", { action });
+          if (res && res.snapshot) applySnapshot(res.snapshot, true);
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
       onResetSection: async (section) => {
         try {
           const res = await invoke("reset_section", { section });
           state.conflictsPreview = null;
+          state.gamepadConflictsPreview = null;
+          state.confirmResetAll = false;
           applySnapshot(res.snapshot, false);
           setToast(i18n.t("footer.reset"), "ok");
         } catch (err) {
@@ -191,15 +321,16 @@
       onActivateSafeGamepadPreset: async () => {
         try {
           const res = await invoke("activate_gamepad_safe_preset", {});
+          state.gamepadConflictsPreview = null;
           applySnapshot(res.snapshot, false);
           setToast(i18n.t("footer.clean"), "ok");
         } catch (err) {
           setToast(err.message, "err");
         }
       },
-      onTestAudio: async (volume) => {
+      onTestAudio: async (volume, kind = "success") => {
         try {
-          await invoke("test_audio", { kind: "success", volume: Math.round(volume) });
+          await invoke("test_audio", { kind, volume: Math.round(volume) });
         } catch (err) {
           setToast(err.message, "err");
         }
@@ -223,7 +354,10 @@
           const data = await invoke("repo_sync", payload);
           if (payload.action === "build_exe") {
             state.buildLog = data.log || "Build finished.";
+            await refreshSnapshot(true);
             setToast("Build finished cleanly.", "ok");
+          } else if (payload.action === "deploy_installed") {
+            setToast(`Updated installed EXEs in ${data.target_dir || "Program Files"}.`, "ok");
           } else {
             state.repoFetchResult = data;
             setToast(
@@ -261,6 +395,7 @@
     for (const node of nodes) {
       if (node) dom.mainScroll.appendChild(node);
     }
+    applySearchHighlight();
     dom.mainScroll.scrollTop = prevScrollTop;
   }
 
@@ -270,6 +405,7 @@
       state.draft = deepClone(snap.config || {});
       state.dirty = false;
       state.conflictsPreview = snap.hotkey_conflicts || null;
+      state.gamepadConflictsPreview = snap.gamepad_conflicts || null;
     }
     renderHeaderAndFooter();
     renderSidebar();
@@ -319,8 +455,56 @@
 
   refreshSnapshot(false).catch((err) => setToast(err.message, "err"));
 
+  if (dom.sidebarSearch) {
+    const SEARCH_KEYWORDS = {
+      hud: ["hud", "radar", "minimap", "opacity", "zoom", "obs", "screenshot", "overlay", "binding"],
+      hotkeys: ["hotkey", "key", "mouse", "suppress", "f2", "f3", "f5", "f6", "alt", "shortcut"],
+      audio: ["audio", "sound", "chime", "volume", "mute"],
+      gamepad: ["controller", "gamepad", "xbox", "playstation", "nintendo", "deadzone", "trigger", "r3", "l3", "glyph"],
+      updates: ["update", "release", "git", "main", "branch", "build", "exe", "install"],
+      advanced: ["json", "folder", "config", "diagnostic", "hoyolab", "reset", "route"],
+      general: ["language", "port", "lan", "radius", "detour", "farm", "sync", "map", "appsample", "quick"]
+    };
+    dom.sidebarSearch.addEventListener("input", () => {
+      state.searchQuery = dom.sidebarSearch.value || "";
+      applySearchHighlight();
+    });
+    dom.sidebarSearch.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        const q = (dom.sidebarSearch.value || "").trim().toLowerCase();
+        if (!q) return;
+        for (const [tabId, words] of Object.entries(SEARCH_KEYWORDS)) {
+          if (words.some((w) => w.includes(q) || q.includes(w))) {
+            if (state.activeTab !== tabId) {
+              state.activeTab = tabId;
+              dom.mainScroll.scrollTop = 0;
+              renderSidebar();
+              renderActiveView();
+            }
+            break;
+          }
+        }
+      }
+    });
+  }
+
+  window.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+      e.preventDefault();
+      if (state.dirty && dom.btnSave && !dom.btnSave.disabled) {
+        dom.btnSave.click();
+      }
+    } else if (e.key === "Escape" && state.gamepadRecord) {
+      stopGamepadPolling();
+      state.gamepadRecord = null;
+      invoke("gamepad_record", { mode: "cancel" }).catch(() => {});
+      renderActiveView();
+    }
+  });
+
   setInterval(() => {
-    if (state.activeTab !== "gamepad") return;
+    if (!["gamepad", "general", "hotkeys"].includes(state.activeTab)) return;
+    if (state.gamepadRecord) return;
     const ae = document.activeElement;
     if (ae && dom.mainScroll.contains(ae) && ["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName)) {
       return;
