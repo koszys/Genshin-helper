@@ -107,6 +107,32 @@ pub fn open_or_focus(state: Arc<AppState>) {
     }
 }
 
+/// Toggles the Settings & Updates window: closes it if already open, otherwise opens it.
+/// Returns `true` when opened and `false` when closed.
+pub fn toggle(state: Arc<AppState>) -> bool {
+    let is_open = {
+        let mut guard = slot().lock().unwrap_or_else(|e| e.into_inner());
+        if guard.hwnd != 0 {
+            let hwnd = HWND(guard.hwnd as *mut std::ffi::c_void);
+            if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
+                true
+            } else {
+                guard.hwnd = 0;
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if is_open {
+        close_window();
+        false
+    } else {
+        open_or_focus(state);
+        true
+    }
+}
+
 /// Closes the Settings & Updates window if open and waits briefly for thread shutdown.
 pub fn close_window() {
     let (hwnd_raw, join_handle) = {

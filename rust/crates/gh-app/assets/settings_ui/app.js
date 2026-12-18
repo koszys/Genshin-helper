@@ -505,6 +505,7 @@
   setInterval(() => {
     if (!["gamepad", "general", "hotkeys"].includes(state.activeTab)) return;
     if (state.gamepadRecord) return;
+    if (dom.mainScroll.querySelector(".hotkey-pill.is-recording")) return;
     const ae = document.activeElement;
     if (ae && dom.mainScroll.contains(ae) && ["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName)) {
       return;

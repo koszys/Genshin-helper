@@ -581,7 +581,7 @@ async fn main() {
         hud_toast: Arc::clone(&hud_toast),
         hud_cheat_sheet: Arc::clone(&hud_cheat_sheet),
         open_gui_cb: Mutex::new(Some(Arc::new(|st| {
-            crate::settings_gui::open_or_focus(Arc::clone(st));
+            crate::settings_gui::toggle(Arc::clone(st));
         }))),
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
