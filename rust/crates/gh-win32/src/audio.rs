@@ -237,8 +237,11 @@ struct AudioSharedState {
     closed: bool,
     queue: VecDeque<(&'static str, i32)>,
     wav_cache: HashMap<(&'static str, i32), Arc<[u8]>>,
+    last_cue_played: HashMap<(AudioCue, &'static str), std::time::Instant>,
     worker_started: bool,
 }
+
+const CUE_COOLDOWN: std::time::Duration = std::time::Duration::from_millis(350);
 
 struct AudioWorkerInner {
     state: Mutex<AudioSharedState>,
@@ -275,6 +278,7 @@ impl AudioFeedback {
                     closed: false,
                     queue: VecDeque::with_capacity(MAX_QUEUE_LEN),
                     wav_cache: HashMap::new(),
+                    last_cue_played: HashMap::new(),
                     worker_started: false,
                 }),
                 cv: Condvar::new(),
@@ -426,6 +430,17 @@ impl AudioFeedback {
             let mut guard = self.inner.state.lock().expect("audio state lock poisoned");
             if guard.closed {
                 return false;
+            }
+            if !force
+                && let Some(c) = cue
+            {
+                let now = std::time::Instant::now();
+                if let Some(prev) = guard.last_cue_played.get(&(c, norm_kind))
+                    && now.duration_since(*prev) < CUE_COOLDOWN
+                {
+                    return false;
+                }
+                guard.last_cue_played.insert((c, norm_kind), now);
             }
             if guard.queue.len() >= MAX_QUEUE_LEN {
                 guard.queue.pop_front();

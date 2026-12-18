@@ -4426,12 +4426,11 @@ impl NavHudOffscreen {
             _ => NavGuidance::default(),
         };
 
-        let mut guide_zoomed = s.guide_zoomed;
+        let guide_zoomed = s.guide_zoomed;
         let target_id = guidance.target.as_ref().map(|t| t.id.clone());
         if target_id != self.last_target_id {
             self.distance_smoother.reset();
             self.last_target_id = target_id;
-            guide_zoomed = false;
         }
 
         // The window steps its springs at least every RENDER_TICK_MS; one long step per slower
@@ -4669,10 +4668,10 @@ impl NavHandler {
             layout_label,
             hold_progress,
             spot_image,
-            mut state_ver,
+            state_ver,
             flash,
             guide_open,
-            mut guide_zoomed,
+            guide_zoomed,
             guide_zoom_mode,
             guide_status,
             guide_suggestion_raw,
@@ -4770,13 +4769,6 @@ impl NavHandler {
             self.distance_smoother.reset();
             self.last_target_id = target_id;
             self.stop_guide_anim(ctx);
-            if guide_zoomed {
-                let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
-                g.guide_zoomed = false;
-                g.state_version += 1;
-                state_ver = g.state_version;
-                guide_zoomed = false;
-            }
         }
 
         let (smoothed_dist, smoothed_delta) = smooth_hud_motion(
@@ -5780,7 +5772,6 @@ impl NavMiniHud {
         {
             let mut g = self.shared.lock().expect("nav hud shared lock poisoned");
             g.want_visible = false;
-            g.guide_zoomed = false;
         }
         self.host.post_message(WM_APP_HIDE, 0, 0)
     }
@@ -7323,8 +7314,8 @@ mod tests {
         ));
         wait_render(
             &hud,
-            || hud.is_guide_open() && !hud.is_guide_zoomed() && hud.last_render_meta().title.contains("Câu đố nhỏ"),
-            "target switch reset guide_zoomed",
+            || hud.is_guide_open() && hud.is_guide_zoomed() && hud.last_render_meta().title.contains("Câu đố nhỏ"),
+            "target switch preserves guide_zoomed",
         );
 
         hud.set_guide_open(false, None);
@@ -7368,8 +7359,8 @@ mod tests {
         assert!(hud.hide());
         wait_render(
             &hud,
-            || !hud.is_visible() && !hud.is_guide_zoomed(),
-            "hud hidden",
+            || !hud.is_visible() && hud.is_guide_zoomed(),
+            "hud hidden preserves guide_zoomed",
         );
 
         hud.close();

@@ -39,6 +39,7 @@ use gh_cv::locator::{LocateResult, MapLocator};
 use gh_cv::map_state::{MapScreenStateMachine, MapState};
 use gh_cv::minimap_tracker::HybridMinimapTracker;
 use gh_cv::view_tracker::ViewTransform;
+use gh_hud::cheat_sheet::{CheatSheetRow, CheatSheetScene, HudCheatSheetOverlay};
 use gh_hud::mmap_overlay::{
     MMapGuideScene, MMapOverlayController, MMapOverlayMode, parse_hex_rgba,
 };
@@ -75,7 +76,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -99,6 +100,7 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "route_prev",
     "route_next",
     "route_stop",
+    "cheat_sheet",
 ];
 
 pub fn is_replay_dispatchable_hotkey(action: &str) -> bool {
@@ -147,6 +149,9 @@ pub fn diagnostic_toast_content(bundle: &Value) -> (String, String, ToastKind, &
 
 /// Shared production hotkey dispatcher invoked by both live `GenshinHelper.exe` and `gh-sim` replay.
 pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
+    if crate::settings_gui::is_hotkey_recording() {
+        return;
+    }
     match action {
         "debug" => {
             let _ = state.handle_debug_action("hotkey_debug", "", true);
@@ -165,6 +170,8 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "route_prev" => state.handle_route_prev_hotkey(),
         "route_next" => state.handle_route_next_hotkey(),
         "route_stop" => state.handle_route_stop_hotkey(),
+        "open_gui" => state.handle_open_gui_hotkey(),
+        "cheat_sheet" => state.handle_cheat_sheet_hotkey(),
         _ => {}
     }
 }
@@ -212,6 +219,8 @@ pub struct UiFrameSnapshot {
     pub radar_enabled: bool,
     pub radar_active: bool,
     pub radar_edit_mode: bool,
+    #[serde(default)]
+    pub cheat_sheet_visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +510,8 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "route_prev" => cfg.hotkey_route_prev.clone(),
         "route_next" => cfg.hotkey_route_next.clone(),
         "route_stop" => cfg.hotkey_route_stop.clone(),
+        "open_gui" => cfg.hotkey_open_gui.clone(),
+        "cheat_sheet" => cfg.hotkey_cheat_sheet.clone(),
         _ => String::new(),
     }
 }
@@ -526,6 +537,8 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "route_prev" => cfg.hotkey_route_prev = norm,
         "route_next" => cfg.hotkey_route_next = norm,
         "route_stop" => cfg.hotkey_route_stop = norm,
+        "open_gui" => cfg.hotkey_open_gui = norm,
+        "cheat_sheet" => cfg.hotkey_cheat_sheet = norm,
         _ => return false,
     }
     true
@@ -683,6 +696,8 @@ const RADAR_NEARBY_COVERAGE_INSIDE_FACTOR: f64 = 0.95;
 const RADAR_NEARBY_COVERAGE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const NEARBY_PINS_QUERY_LIMIT: usize = 40;
 
+pub type OpenGuiCallback = Arc<dyn Fn(&Arc<AppState>) + Send + Sync>;
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -701,6 +716,9 @@ pub struct AppState {
     pub route_state: Mutex<RouteState>,
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub last_bcast_active_target_sig: Mutex<String>,
+    pub last_connected_toast: Mutex<Option<(String, Instant)>>,
+    pub last_controller_toast: Mutex<Option<Instant>>,
+    pub last_active_input: AtomicU8,
     pub community_download_active: std::sync::atomic::AtomicUsize,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
     pub locator: Option<Arc<MapLocator>>,
@@ -722,6 +740,8 @@ pub struct AppState {
     pub radar_screen_offset: (i32, i32),
     pub pin_icon_cache: PinIconCache,
     pub hud_toast: Arc<HudToastOverlay>,
+    pub hud_cheat_sheet: Arc<HudCheatSheetOverlay>,
+    pub open_gui_cb: Mutex<Option<OpenGuiCallback>>,
     pub audio: Arc<AudioFeedback>,
     pub tray: Mutex<Option<Arc<SystemTrayApp>>>,
     pub hotkey_mgr: Arc<UnifiedHotkeyManager>,
@@ -750,6 +770,46 @@ impl AppState {
     pub fn record_diag_event(&self, kind: &str, detail: &str) {
         let up = self.start_instant.elapsed().as_secs_f64();
         self.event_ring.record(up, kind, detail);
+    }
+
+    pub fn show_map_connected_toast(&self, provider_id: &str) {
+        let norm = match provider_id.trim().to_ascii_lowercase().as_str() {
+            "appsample" => "appsample",
+            "kongying" => "kongying",
+            _ => "hoyolab",
+        };
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .last_connected_toast
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((ref prev_prov, prev_ts)) = *guard
+                && prev_prov == norm
+                && now.saturating_duration_since(prev_ts).as_secs_f64() < 2.5
+            {
+                return;
+            }
+            *guard = Some((norm.to_owned(), now));
+        }
+        let provider_label = match norm {
+            "appsample" => "AppSample Map",
+            "kongying" => "Kongying Map",
+            _ => "HoYoLAB Map",
+        };
+        let title = gh_core::i18n::t("toast.map_connected.title", &[]);
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        self.hud_toast.show_toast(
+            &title,
+            provider_label,
+            gh_hud::toast::ToastKind::Success,
+            2600,
+            rect,
+        );
     }
 
     pub fn record_session_event_with<F>(&self, kind: &str, build_fields: F)
@@ -846,6 +906,7 @@ impl AppState {
             radar_enabled,
             radar_active: self.is_radar_active(),
             radar_edit_mode,
+            cheat_sheet_visible: self.hud_cheat_sheet.is_visible(),
         }
     }
 
@@ -3320,22 +3381,118 @@ impl AppState {
         cleared
     }
 
-    pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
-        let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
-        let snap = self.gamepad_mgr.telemetry_snapshot();
-        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+    pub fn record_active_input_source(&self, is_controller: bool) {
+        let next = if is_controller { 2u8 } else { 1u8 };
+        let prev = self.last_active_input.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.refresh_nav_hud_labels();
+        }
+    }
 
-        let resolve = |act: &str| -> String {
-            if gp_cfg.enabled
-                && let Some(raw) = gp_cfg.bindings.get(act)
-                && !raw.trim().is_empty()
-            {
-                let disp = format_gamepad_combo_display(raw, style);
-                if !disp.is_empty() {
-                    return disp;
+    pub fn resolved_input_mode_label(&self) -> &'static str {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        match mode.as_str() {
+            "keyboard" => "keyboard",
+            "controller" => {
+                if cfg.gamepad.enabled {
+                    "controller"
+                } else {
+                    "keyboard"
                 }
             }
-            self.hotkey_mgr.get_display_name(act)
+            "both" => {
+                if cfg.gamepad.enabled {
+                    "both"
+                } else {
+                    "keyboard"
+                }
+            }
+            _ => {
+                if !cfg.gamepad.enabled {
+                    return "keyboard";
+                }
+                let src = self.last_active_input.load(Ordering::Acquire);
+                let connected = !self
+                    .gamepad_mgr
+                    .telemetry_snapshot()
+                    .connected_controllers
+                    .is_empty();
+                match src {
+                    1 => "keyboard",
+                    2 if connected => "controller",
+                    2 => "keyboard",
+                    _ => {
+                        if connected {
+                            "controller"
+                        } else {
+                            "keyboard"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let gp_cfg = cfg.gamepad;
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+        let binding_mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        let raw_src = self.last_active_input.load(Ordering::Acquire);
+
+        let use_controller = match binding_mode.as_str() {
+            "keyboard" => false,
+            "controller" => gp_cfg.enabled,
+            "both" => false,
+            _ => {
+                if !gp_cfg.enabled || raw_src == 1 {
+                    false
+                } else if raw_src == 2 {
+                    if snap.connected_controllers.is_empty() {
+                        let _ = self
+                            .last_active_input
+                            .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+
+        let resolve_gp = |act: &str| -> Option<String> {
+            if !gp_cfg.enabled {
+                return None;
+            }
+            let raw = gp_cfg.bindings.get(act)?;
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let disp = format_gamepad_combo_display(raw, style);
+            if disp.is_empty() { None } else { Some(disp) }
+        };
+
+        let resolve = |act: &str| -> String {
+            let kb = self.hotkey_mgr.get_display_name(act);
+            if binding_mode == "both" {
+                if let Some(gp) = resolve_gp(act)
+                    && !gp.eq_ignore_ascii_case(&kb)
+                {
+                    if kb.is_empty() {
+                        return gp;
+                    }
+                    return format!("{kb} / {gp}");
+                }
+                return kb;
+            }
+            if use_controller && let Some(gp) = resolve_gp(act) {
+                return gp;
+            }
+            kb
         };
 
         (
@@ -3351,6 +3508,172 @@ impl AppState {
         self.nav_hud
             .set_hotkey_labels(Some(&mark), Some(&guide), Some(&layout));
         self.nav_hud.set_guide_next_hotkey_label(&guide_next);
+        self.refresh_cheat_sheet_if_open();
+    }
+
+    pub fn set_open_gui_handler(&self, cb: OpenGuiCallback) {
+        *self
+            .open_gui_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    fn cheat_sheet_action_label_key(action: &str) -> Option<&'static str> {
+        match action {
+            "nav_mark" => Some("cheat_sheet.act.nav_mark"),
+            "nav_undo" => Some("cheat_sheet.act.nav_undo"),
+            "nav_next" => Some("cheat_sheet.act.nav_next"),
+            "nav_guide" => Some("cheat_sheet.act.nav_guide"),
+            "nav_guide_next" => Some("cheat_sheet.act.nav_guide_next"),
+            "nav_unlock" => Some("cheat_sheet.act.nav_unlock"),
+            "nav_detour" => Some("cheat_sheet.act.nav_detour"),
+            "nav_layout" => Some("cheat_sheet.act.nav_layout"),
+            "nav_toggle" => Some("cheat_sheet.act.nav_toggle"),
+            "radar_toggle" => Some("cheat_sheet.act.radar_toggle"),
+            "route_prev" => Some("cheat_sheet.act.route_prev"),
+            "route_next" => Some("cheat_sheet.act.route_next"),
+            "route_stop" => Some("cheat_sheet.act.route_stop"),
+            "switch" => Some("cheat_sheet.act.switch"),
+            "open_gui" => Some("cheat_sheet.act.open_gui"),
+            "cheat_sheet" => Some("cheat_sheet.act.cheat_sheet"),
+            "debug" => Some("cheat_sheet.act.debug"),
+            _ => None,
+        }
+    }
+
+    pub fn build_cheat_sheet_scene(&self) -> CheatSheetScene {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+        let binding_mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        let raw_src = self.last_active_input.load(Ordering::Acquire);
+        let pad_connected = !snap.connected_controllers.is_empty();
+        let prefer_controller = match binding_mode.as_str() {
+            "controller" => cfg.gamepad.enabled,
+            "keyboard" | "both" => false,
+            _ => cfg.gamepad.enabled && (raw_src == 2 || (raw_src == 0 && pad_connected)),
+        };
+        let show_controller_col = cfg.gamepad.enabled || pad_connected;
+
+        let resolve_pad = |act: &str| -> String {
+            cfg.gamepad
+                .bindings
+                .get(act)
+                .map(|raw| raw.trim())
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| format_gamepad_combo_display(raw, style))
+                .unwrap_or_default()
+        };
+
+        let ordered_actions = [
+            "nav_mark",
+            "nav_undo",
+            "nav_next",
+            "nav_guide",
+            "nav_guide_next",
+            "nav_unlock",
+            "nav_detour",
+            "nav_layout",
+            "nav_toggle",
+            "radar_toggle",
+            "route_prev",
+            "route_next",
+            "route_stop",
+            "switch",
+            "open_gui",
+            "cheat_sheet",
+            "debug",
+        ];
+
+        let mut rows = Vec::with_capacity(ordered_actions.len());
+        for act in ordered_actions {
+            let label = Self::cheat_sheet_action_label_key(act)
+                .map(|k| t(k, &[]))
+                .unwrap_or_else(|| act.to_owned());
+            rows.push(CheatSheetRow {
+                action: act.to_owned(),
+                label,
+                kb_combo: self.hotkey_mgr.get_display_name(act),
+                pad_combo: resolve_pad(act),
+            });
+        }
+
+        let close_kb = self.hotkey_mgr.get_display_name("cheat_sheet");
+        let close_pad = if prefer_controller {
+            resolve_pad("cheat_sheet")
+        } else {
+            String::new()
+        };
+        let close_hk = if !close_pad.is_empty() && !close_kb.is_empty() {
+            format!("{close_kb} / {close_pad}")
+        } else if !close_pad.is_empty() {
+            close_pad
+        } else {
+            close_kb
+        };
+
+        let device_badge = if prefer_controller {
+            t("cheat_sheet.device.controller", &[])
+        } else {
+            t("cheat_sheet.device.kb", &[])
+        };
+
+        let anchor_rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+
+        CheatSheetScene {
+            title: t("cheat_sheet.title", &[]),
+            close_hint: t("cheat_sheet.hint", &[("hotkey", &close_hk)]),
+            col_action: t("cheat_sheet.col_action", &[]),
+            col_kb: t("cheat_sheet.col_kb", &[]),
+            col_pad: t("cheat_sheet.col_pad", &[]),
+            device_badge,
+            prefer_controller,
+            show_controller_col,
+            rows,
+            anchor_rect,
+        }
+    }
+
+    pub fn refresh_cheat_sheet_if_open(&self) {
+        if self.hud_cheat_sheet.is_visible() {
+            let scene = self.build_cheat_sheet_scene();
+            self.hud_cheat_sheet.update_if_visible(scene);
+        }
+    }
+
+    pub fn handle_open_gui_hotkey(self: &Arc<Self>) {
+        let cb = self
+            .open_gui_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(self);
+        }
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        let _ = self.hud_toast.show_toast(
+            &t("toast.open_gui.title", &[]),
+            &self.hotkey_mgr.get_display_name("open_gui"),
+            ToastKind::Info,
+            1200,
+            rect,
+        );
+        self.audio.play_cue(AudioCue::Nav, "info", false);
+    }
+
+    pub fn handle_cheat_sheet_hotkey(&self) {
+        let scene = self.build_cheat_sheet_scene();
+        let vis = self.hud_cheat_sheet.toggle(scene);
+        self.audio
+            .play_cue(AudioCue::Nav, if vis { "info" } else { "undo" }, false);
     }
 
     pub fn nav_flash(&self, key: &str, kind: HudPalette, duration_s: f64, args: &[(&str, &str)]) {
@@ -3900,6 +4223,7 @@ impl AppState {
                 .reset();
             self.pause_minimap_tracker("standby");
             self.nav_hud.hide();
+            self.hud_cheat_sheet.hide();
         }
         self.refresh_tray_state();
         active
@@ -3969,6 +4293,8 @@ impl AppState {
 
         if nav_changed {
             self.refresh_nav_hud_labels();
+        } else if !applied.is_empty() {
+            self.refresh_cheat_sheet_if_open();
         }
 
         if !applied.is_empty() {
@@ -4062,6 +4388,52 @@ impl AppState {
             false,
         );
         status_json
+    }
+
+    pub fn on_controller_hardware_connected(self: &Arc<Self>) {
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let count = snap.connected_controllers.len();
+        let _ = self.maybe_auto_enable_gamepad_with_count(count);
+        if count == 0 {
+            return;
+        }
+        self.record_active_input_source(true);
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if !cfg.gamepad.enabled {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .last_controller_toast
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *guard
+                && now.saturating_duration_since(prev).as_secs_f64() < 5.0
+            {
+                return;
+            }
+            *guard = Some(now);
+        }
+        let (mark_lbl, guide_lbl, _, _) = self.resolve_nav_hud_labels();
+        let glyph_name = match snap.detected_glyph_style.as_str() {
+            "playstation" => "PlayStation",
+            "nintendo" => "Nintendo",
+            _ => "Xbox",
+        };
+        let subtitle = if !mark_lbl.is_empty() && !guide_lbl.is_empty() {
+            format!("{glyph_name} · {mark_lbl} / {guide_lbl}")
+        } else {
+            glyph_name.to_owned()
+        };
+        let title = gh_core::i18n::t("toast.controller_connected.title", &[]);
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        self.hud_toast
+            .show_toast(&title, &subtitle, ToastKind::Success, 2600, rect);
     }
 
     pub fn maybe_auto_enable_gamepad_on_controller_connect(self: &Arc<Self>) -> bool {
@@ -4275,11 +4647,7 @@ impl AppState {
             self.prefetch_map_locales_for_lang(&resolved);
         }
         self.refresh_last_sync_localization(&resolved);
-        self.nav_hud.set_hotkey_labels(
-            Some(&self.hotkey_mgr.get_display_name("nav_mark")),
-            Some(&self.hotkey_mgr.get_display_name("nav_guide")),
-            Some(&self.hotkey_mgr.get_display_name("nav_layout")),
-        );
+        self.refresh_nav_hud_labels();
         self.nav_hud.set_language(Some(&resolved));
 
         if let Some(ref tgt) = cur_target
@@ -6207,6 +6575,9 @@ fn make_test_state_full(
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
+        last_connected_toast: Mutex::new(None),
+        last_controller_toast: Mutex::new(None),
+        last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(None),
         locator: None,
@@ -6235,6 +6606,10 @@ fn make_test_state_full(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
+        hud_cheat_sheet: Arc::new(HudCheatSheetOverlay::new_with_offset(
+            gh_hud::layered::OFFSCREEN_TEST_OFFSET,
+        )),
+        open_gui_cb: Mutex::new(None),
         audio: Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
@@ -7608,6 +7983,7 @@ mod tests {
 
                 state.nav_hud.close();
                 state.hud_toast.close();
+                state.hud_cheat_sheet.close();
                 state.guide_fetcher.stop();
                 state.audio.close();
                 state.capturer.close();
@@ -8085,6 +8461,35 @@ mod tests {
         state.set_gamepad(&json!({ "enabled": false })).unwrap();
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
         assert_ne!(kb_mark, "R3 + □");
+
+        // Binding modes ("keyboard", "controller", "both") + active input switch.
+        state
+            .set_gamepad(&json!({
+                "enabled": true,
+                "glyph_style": "playstation",
+                "preset": "safe",
+            }))
+            .unwrap();
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "both".to_owned();
+        });
+        let (both_mark, _, _, _) = state.resolve_nav_hud_labels();
+        assert!(
+            both_mark.contains(" / R3 + □"),
+            "expected paired keyboard + controller label, got {both_mark}"
+        );
+
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "keyboard".to_owned();
+        });
+        let (forced_kb, _, _, _) = state.resolve_nav_hud_labels();
+        assert!(!forced_kb.contains("R3 +"));
+
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "auto".to_owned();
+        });
+        state.record_active_input_source(false);
+        assert_eq!(state.resolved_input_mode_label(), "keyboard");
 
         let _ = std::fs::remove_dir_all(&root);
     }

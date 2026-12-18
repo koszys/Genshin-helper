@@ -69,7 +69,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
@@ -862,6 +862,9 @@ fn build_offline_replay_state_with_ocr_cache(
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
+        last_connected_toast: Mutex::new(None),
+        last_controller_toast: Mutex::new(None),
+        last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((stack.minimap_tracker, 0.0))),
         locator: Some(Arc::clone(&stack.locator)),
@@ -896,6 +899,10 @@ fn build_offline_replay_state_with_ocr_cache(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
+        hud_cheat_sheet: Arc::new(gh_hud::cheat_sheet::HudCheatSheetOverlay::new_with_offset(
+            gh_hud::layered::OFFSCREEN_TEST_OFFSET,
+        )),
+        open_gui_cb: Mutex::new(None),
         audio: Arc::new(AudioFeedback::with_sink(false, 0, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),

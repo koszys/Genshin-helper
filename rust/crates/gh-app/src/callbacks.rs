@@ -486,6 +486,22 @@ impl ServerCallbacks for AppServerCallbacks {
                 "display_name_nav_detour".into(),
                 Value::String(self.state.hotkey_mgr.get_display_name("nav_detour")),
             );
+            m.insert(
+                "hotkey_open_gui".into(),
+                Value::String(cfg.hotkey_open_gui.clone()),
+            );
+            m.insert(
+                "display_name_open_gui".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("open_gui")),
+            );
+            m.insert(
+                "hotkey_cheat_sheet".into(),
+                Value::String(cfg.hotkey_cheat_sheet.clone()),
+            );
+            m.insert(
+                "display_name_cheat_sheet".into(),
+                Value::String(self.state.hotkey_mgr.get_display_name("cheat_sheet")),
+            );
             m.insert("gamepad".into(), self.state.gamepad_status_json());
             m.insert(
                 "route_auto_pass_farm".into(),
@@ -1513,6 +1529,11 @@ impl ServerCallbacks for AppServerCallbacks {
         }
         self.state.broadcast_active_target_state(false);
         self.state.push_lan_snapshot(true);
+        self.state.show_map_connected_toast(provider_id);
+    }
+
+    fn on_client_connected(&self, provider_id: &str) {
+        self.state.show_map_connected_toast(provider_id);
     }
 }
 

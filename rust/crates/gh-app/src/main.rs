@@ -17,6 +17,7 @@ use gh_app::session_recorder::{
     DEFAULT_SESSION_FPS, SessionCodec, SessionRecorder, SessionRecorderConfig,
     validate_ffmpeg_path,
 };
+use gh_app::settings_gui;
 use gh_app::state::{
     AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState,
     TrackingPerfCounters, WINDOW_TITLES, get_hotkey_field,
@@ -52,7 +53,7 @@ use gh_win32::tray::{SystemTrayApp, TrayCallbacks};
 use gh_win32::win_ocr::WindowsOcrService;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -78,6 +79,10 @@ pub struct CliArgs {
     /// Start silently in background tray
     #[arg(long)]
     pub minimized: bool,
+
+    /// Open the Desktop Settings & Updates window on startup (or focus existing instance)
+    #[arg(long, visible_alias = "gui")]
+    pub settings: bool,
 
     /// Sync/hydrate HoYoLAB map datasets into the data directory and exit
     #[arg(long)]
@@ -256,6 +261,9 @@ async fn main() {
         match SingleInstanceMutex::acquire_for_port(cfg.ws_port) {
             Ok(Some(g)) => Some(g),
             Ok(None) => {
+                if args.settings {
+                    settings_gui::signal_existing_settings_window();
+                }
                 tracing::info!("Another GenshinHelper instance is already running. Exiting.");
                 return;
             }
@@ -358,6 +366,10 @@ async fn main() {
     let audio = Arc::new(AudioFeedback::new(cfg.audio_enabled, cfg.audio_volume));
     audio.set_cues(cfg.audio_cues);
     let hud_toast = Arc::new(HudToastOverlay::new());
+    let hud_cheat_sheet = Arc::new(gh_hud::cheat_sheet::HudCheatSheetOverlay::new());
+    if cfg.nav_hud_capture_visible && session_rec_spec.is_none() {
+        hud_cheat_sheet.set_capture_visible(true);
+    }
     if gh_hud::layered::is_hud_offscreen_env() {
         tracing::info!(
             "[Startup] HUD offscreen mode active (offset={:?})",
@@ -520,6 +532,7 @@ async fn main() {
                     srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), act);
                 }
                 gh_app::dispatch_hotkey_action(&st, act);
+                st.record_active_input_source(true);
             }
         }),
     );
@@ -542,6 +555,9 @@ async fn main() {
         route_state: Mutex::new(RouteState::default()),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
+        last_connected_toast: Mutex::new(None),
+        last_controller_toast: Mutex::new(None),
+        last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((minimap_tracker, 0.0))),
         locator: Some(locator),
@@ -563,6 +579,10 @@ async fn main() {
             Duration::from_secs(6),
         ),
         hud_toast: Arc::clone(&hud_toast),
+        hud_cheat_sheet: Arc::clone(&hud_cheat_sheet),
+        open_gui_cb: Mutex::new(Some(Arc::new(|st| {
+            crate::settings_gui::toggle(Arc::clone(st));
+        }))),
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
@@ -623,6 +643,7 @@ async fn main() {
                 {
                     srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), &act_owned);
                 }
+                st.record_active_input_source(false);
                 gh_app::dispatch_hotkey_action(&st, &act_owned);
             }),
             enabled,
@@ -634,9 +655,17 @@ async fn main() {
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
     let st_gp_conn = Arc::clone(&state);
     gamepad_mgr.set_on_controller_connected(Arc::new(move || {
-        let _ = st_gp_conn.maybe_auto_enable_gamepad_on_controller_connect();
+        st_gp_conn.on_controller_hardware_connected();
     }));
     gamepad_mgr.start();
+    let has_init_pad = !state
+        .gamepad_mgr
+        .telemetry_snapshot()
+        .connected_controllers
+        .is_empty();
+    state
+        .last_active_input
+        .store(if has_init_pad { 2 } else { 1 }, Ordering::Release);
     state.refresh_nav_hud_labels();
     state.init_route_persistence();
     state.maybe_spawn_route_guide_enrichment();
@@ -843,6 +872,7 @@ async fn main() {
     if !args.no_tray {
         let st_toggle = Arc::clone(&state);
         let st_diag = Arc::clone(&state);
+        let st_settings = Arc::clone(&state);
         let st_cfg = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
         let st_borderless = Arc::clone(&state);
@@ -868,6 +898,9 @@ async fn main() {
                 on_open_diagnostics: Some(Arc::new(move || {
                     let _ = std::fs::create_dir_all(&st_diag.paths.diagnostics_dir);
                     open_shell_target(&st_diag.paths.diagnostics_dir.to_string_lossy());
+                })),
+                on_open_settings: Some(Arc::new(move || {
+                    settings_gui::open_or_focus(Arc::clone(&st_settings));
                 })),
                 on_open_config_dir: Some(Arc::new(move || {
                     let dir = st_cfg.config_path.parent().unwrap_or(st_cfg.paths.config_dir());
@@ -1002,6 +1035,10 @@ async fn main() {
             });
     }
 
+    if args.settings && !args.no_tray {
+        settings_gui::open_or_focus(Arc::clone(&state));
+    }
+
     if !args.minimized {
         tracing::info!(
             "GenshinHelper v{} ready on http://{}:{}",
@@ -1082,10 +1119,12 @@ async fn main() {
         });
 
     state.updater.cancel_download();
+    settings_gui::close_window();
     state.shutdown_radar();
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();
+    state.hud_cheat_sheet.close();
     if let Some(tray) = state
         .tray
         .lock()

@@ -1393,6 +1393,7 @@ mod tests {
                 radar_enabled: false,
                 radar_active: false,
                 radar_edit_mode: false,
+                cheat_sheet_visible: false,
             },
         );
         uis.insert(
@@ -1405,6 +1406,7 @@ mod tests {
                 radar_enabled: true,
                 radar_active: true,
                 radar_edit_mode: true,
+                cheat_sheet_visible: false,
             },
         );
 

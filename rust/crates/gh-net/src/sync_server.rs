@@ -68,7 +68,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 15] = [
+pub const HOTKEY_ACTIONS: [&str; 17] = [
     "debug",
     "switch",
     "nav_mark",
@@ -84,6 +84,8 @@ pub const HOTKEY_ACTIONS: [&str; 15] = [
     "route_next",
     "route_stop",
     "nav_detour",
+    "open_gui",
+    "cheat_sheet",
 ];
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -189,6 +191,7 @@ struct PollState {
     active_waiters: usize,
     last_sync_info: Option<Value>,
     last_client_poll_ts: Option<Instant>,
+    last_map_connect_ts: Option<Instant>,
     shutdown_requested: bool,
 }
 
@@ -202,6 +205,7 @@ impl PollState {
             active_waiters: 0,
             last_sync_info: None,
             last_client_poll_ts: None,
+            last_map_connect_ts: None,
             shutdown_requested: false,
         }
     }
@@ -605,6 +609,34 @@ async fn notify_provider_if_switched(inner: &Arc<SyncInner>, raw_provider: Optio
         .clone();
     if let Some(cb) = cb_opt {
         let _ = tokio::task::spawn_blocking(move || cb.on_active_provider_change(&new_prov)).await;
+    }
+}
+
+async fn notify_map_client_connected_if_needed(inner: &Arc<SyncInner>, raw_provider: Option<&str>) {
+    const MAP_CONNECT_RETOAST_SECS: f64 = 60.0;
+    let now = Instant::now();
+    let should_notify = {
+        let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+        let fresh = st.active_waiters == 0
+            && st
+                .last_map_connect_ts
+                .is_none_or(|prev| now.saturating_duration_since(prev).as_secs_f64() > MAP_CONNECT_RETOAST_SECS);
+        st.last_map_connect_ts = Some(now);
+        fresh
+    };
+    if !should_notify {
+        return;
+    }
+    let provider = raw_provider
+        .and_then(|s| normalize_provider_opt(Some(s)))
+        .unwrap_or_else(|| inner.current_provider());
+    let cb_opt = inner
+        .callbacks
+        .read()
+        .expect("callbacks lock poisoned")
+        .clone();
+    if let Some(cb) = cb_opt {
+        let _ = tokio::task::spawn_blocking(move || cb.on_client_connected(&provider)).await;
     }
 }
 
@@ -2933,8 +2965,11 @@ async fn handle_tab_visibility(
         closing,
         now,
     });
-    if is_owner && (interacted || focused == Some(true) || visible) {
-        notify_provider_if_switched(&inner, provider_id).await;
+    if !closing {
+        if is_owner && (interacted || focused == Some(true) || visible) {
+            notify_provider_if_switched(&inner, provider_id).await;
+        }
+        notify_map_client_connected_if_needed(&inner, provider_id).await;
     }
     let any_visible = {
         let mut tabs = inner
@@ -3225,6 +3260,8 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "route_next" => cfg.hotkey_route_next = norm.clone(),
         "route_stop" => cfg.hotkey_route_stop = norm.clone(),
         "nav_detour" => cfg.hotkey_nav_detour = norm.clone(),
+        "open_gui" => cfg.hotkey_open_gui = norm.clone(),
+        "cheat_sheet" => cfg.hotkey_cheat_sheet = norm.clone(),
         _ => return (false, String::new()),
     }
     (true, format_hotkey_display_name(&norm))
@@ -3704,6 +3741,7 @@ async fn handle_report_state(
         );
     }
     notify_provider_if_switched(&inner, provider_id).await;
+    notify_map_client_connected_if_needed(&inner, provider_id).await;
     if !req_map.is_empty() {
         const MAX_BROWSER_STATE_KEYS: usize = 128;
         const MAX_BROWSER_STATE_VAL_BYTES: usize = 16 * 1024;
@@ -6279,7 +6317,14 @@ async fn handle_poll(
     State(inner): State<Arc<SyncInner>>,
     Query(query): Query<HashMap<String, String>>,
 ) -> Response {
-    mark_client_poll(&inner);
+    {
+        let now = Instant::now();
+        let mut st = inner.poll_state.lock().expect("poll_state lock poisoned");
+        st.last_client_poll_ts = Some(now);
+        if st.last_map_connect_ts.is_some() {
+            st.last_map_connect_ts = Some(now);
+        }
+    }
 
     let since_seq: Option<i64> = query
         .get("since")
@@ -6387,11 +6432,18 @@ async fn handle_poll(
             }
             _ = sleep => {
                 drop(_guard);
-                let current_seq = inner
-                    .poll_state
-                    .lock()
-                    .expect("poll_state lock poisoned")
-                    .event_seq;
+                let current_seq = {
+                    let now = Instant::now();
+                    let mut st = inner
+                        .poll_state
+                        .lock()
+                        .expect("poll_state lock poisoned");
+                    st.last_client_poll_ts = Some(now);
+                    if st.last_map_connect_ts.is_some() {
+                        st.last_map_connect_ts = Some(now);
+                    }
+                    st.event_seq
+                };
                 let hb = serde_json::to_value(PollEnvelope::heartbeat(current_seq))
                     .unwrap_or_else(|_| json!({"type": "HEARTBEAT", "_seq": current_seq}));
                 return json_response(StatusCode::OK, &hb);

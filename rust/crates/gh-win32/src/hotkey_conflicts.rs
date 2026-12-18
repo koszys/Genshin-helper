@@ -2768,7 +2768,9 @@ mod tests {
             "route_prev": "alt+f5",
             "route_next": "alt+f6",
             "route_stop": "alt+f7",
-            "nav_detour": "alt+v"
+            "nav_detour": "alt+v",
+            "open_gui": "alt+f8",
+            "cheat_sheet": "alt+k"
         });
         let actions: Vec<String> = defaults.as_object().unwrap().keys().cloned().collect();
         let menu_keys = ["nav_layout", "nav_unlock", "route_prev", "route_next", "nav_detour"];

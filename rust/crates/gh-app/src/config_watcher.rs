@@ -59,10 +59,12 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     }
 
     let mut nav_labels_changed = false;
+    let mut hotkeys_changed = false;
     for act in HOTKEY_ACTIONS {
         let old_hk = get_hotkey_field(&old_cfg, act);
         let new_hk = get_hotkey_field(&new_cfg, act);
         if new_hk != old_hk && !new_hk.is_empty() && state.hotkey_mgr.update_binding(act, &new_hk) {
+            hotkeys_changed = true;
             if act.starts_with("nav_") {
                 nav_labels_changed = true;
             }
@@ -76,6 +78,8 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     }
     if nav_labels_changed {
         state.refresh_nav_hud_labels();
+    } else if hotkeys_changed {
+        state.refresh_cheat_sheet_if_open();
     }
 
     if new_cfg.auto_sync_m != old_cfg.auto_sync_m {
@@ -137,11 +141,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             state.prefetch_map_locales_for_lang(&resolved);
         }
         state.refresh_last_sync_localization(&resolved);
-        state.nav_hud.set_hotkey_labels(
-            Some(&state.hotkey_mgr.get_display_name("nav_mark")),
-            Some(&state.hotkey_mgr.get_display_name("nav_guide")),
-            Some(&state.hotkey_mgr.get_display_name("nav_layout")),
-        );
+        state.refresh_nav_hud_labels();
         state.nav_hud.set_language(Some(&resolved));
 
         if let Some(ref tgt) = cur_target
@@ -227,6 +227,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         if new_cfg.nav_hud_capture_visible != old_cfg.nav_hud_capture_visible {
             let vis = new_cfg.nav_hud_capture_visible;
             state.nav_hud.set_capture_visible(vis);
+            state.hud_cheat_sheet.set_capture_visible(vis);
             if state.is_radar_active()
                 && let Ok(guard) = state.radar_map.lock()
                 && let Some(ref ctrl) = *guard
@@ -268,10 +269,15 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
 
     let gp_changed = new_cfg.gamepad != old_cfg.gamepad;
     let gp_safe_changed = new_cfg.gamepad.hud_safe_area != old_cfg.gamepad.hud_safe_area;
+    let binding_mode_changed = new_cfg.nav_hud_binding_mode != old_cfg.nav_hud_binding_mode;
     let next_gp = new_cfg.gamepad.clone();
 
     *state.config.write().expect("config lock poisoned") = new_cfg.clone();
     state.server.update_config(new_cfg);
+
+    if binding_mode_changed && !gp_changed {
+        state.refresh_nav_hud_labels();
+    }
 
     if gp_changed {
         state.gamepad_mgr.update_config(next_gp.clone());

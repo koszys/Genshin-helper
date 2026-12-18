@@ -38,6 +38,7 @@ pub const ID_LAUNCH_BORDERLESS: u32 = 1006;
 pub const ID_SUPPORT: u32 = 1007;
 pub const ID_CHECK_UPDATE: u32 = 1008;
 pub const ID_STOP_SESSION_REC: u32 = 1009;
+pub const ID_OPEN_SETTINGS: u32 = 1010;
 
 const ICON_CONNECTED_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_connected.ico");
 const ICON_IDLE_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_default.ico");
@@ -216,6 +217,11 @@ pub fn build_menu_items_with_update_state(
             is_separator: false,
         },
         TrayMenuItem {
+            cmd_id: ID_OPEN_SETTINGS,
+            label: t_lang("tray.menu.open_settings", lang, &[]),
+            is_separator: false,
+        },
+        TrayMenuItem {
             cmd_id: ID_OPEN_CONFIG,
             label: t_lang("tray.menu.open_config", lang, &[]),
             is_separator: false,
@@ -350,6 +356,7 @@ pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
     pub on_open_diagnostics: Option<TrayCallback>,
+    pub on_open_settings: Option<TrayCallback>,
     pub on_open_config_dir: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
     pub on_launch_borderless: Option<TrayCallback>,
@@ -375,6 +382,7 @@ struct TrayMutableState {
     nid_added: bool,
     icons: HashMap<TrayState, (isize, bool)>,
     taskbar_created_msg: u32,
+    open_settings_msg: u32,
 }
 
 impl TrayMutableState {
@@ -578,11 +586,15 @@ unsafe extern "system" fn tray_wnd_proc(
     // SAFETY: `TrayShared` stays alive for the whole lifetime of the message loop.
     let shared = unsafe { &*ptr };
 
-    let taskbar_msg = shared
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .taskbar_created_msg;
+    let (taskbar_msg, open_settings_msg) = {
+        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.taskbar_created_msg, g.open_settings_msg)
+    };
+
+    if open_settings_msg != 0 && msg == open_settings_msg {
+        TrayShared::dispatch_cb(shared.callbacks.on_open_settings.as_ref());
+        return LRESULT(0);
+    }
 
     if taskbar_msg != 0 && msg == taskbar_msg {
         shared.apply_notify_icon(hwnd, NIM_ADD);
@@ -623,6 +635,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 ID_OPEN_DIAG => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_diagnostics.as_ref());
+                }
+                ID_OPEN_SETTINGS => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_open_settings.as_ref());
                 }
                 ID_OPEN_CONFIG => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_config_dir.as_ref());
@@ -724,6 +739,7 @@ impl SystemTrayApp {
                     nid_added: false,
                     icons: HashMap::new(),
                     taskbar_created_msg: 0,
+                    open_settings_msg: 0,
                 }),
                 ready_cv: Condvar::new(),
                 callbacks,
@@ -736,9 +752,11 @@ impl SystemTrayApp {
     fn ui_thread_main(shared: Arc<TrayShared>) {
         // SAFETY: Registering Explorer's `TaskbarCreated` broadcast message for tray icon recovery.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let open_settings_msg = unsafe { RegisterWindowMessageW(w!("GenshinHelper_OpenSettings")) };
         {
             let mut guard = shared.inner.lock().expect("tray state lock poisoned");
             guard.taskbar_created_msg = taskbar_created;
+            guard.open_settings_msg = open_settings_msg;
         }
 
         let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
@@ -1018,8 +1036,8 @@ mod tests {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 11);
-            assert_eq!(paused_items.len(), 11);
+            assert_eq!(active_items.len(), 12);
+            assert_eq!(paused_items.len(), 12);
 
             assert_eq!(active_items[0].cmd_id, ID_TOGGLE_ENGINE);
             assert_ne!(active_items[0].label, paused_items[0].label);
@@ -1030,7 +1048,7 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![3, 6, 9]);
+            assert_eq!(seps, vec![3, 7, 10]);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
@@ -1038,6 +1056,7 @@ mod tests {
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_LAUNCH_BORDERLESS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_DIAG));
+            assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_SETTINGS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_CONFIG));
 
             let upd_items = build_menu_items_with_update(true, lang, Some("v5.8.0"));
