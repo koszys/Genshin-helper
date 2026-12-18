@@ -59,10 +59,12 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     }
 
     let mut nav_labels_changed = false;
+    let mut hotkeys_changed = false;
     for act in HOTKEY_ACTIONS {
         let old_hk = get_hotkey_field(&old_cfg, act);
         let new_hk = get_hotkey_field(&new_cfg, act);
         if new_hk != old_hk && !new_hk.is_empty() && state.hotkey_mgr.update_binding(act, &new_hk) {
+            hotkeys_changed = true;
             if act.starts_with("nav_") {
                 nav_labels_changed = true;
             }
@@ -76,6 +78,8 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     }
     if nav_labels_changed {
         state.refresh_nav_hud_labels();
+    } else if hotkeys_changed {
+        state.refresh_cheat_sheet_if_open();
     }
 
     if new_cfg.auto_sync_m != old_cfg.auto_sync_m {
@@ -223,6 +227,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         if new_cfg.nav_hud_capture_visible != old_cfg.nav_hud_capture_visible {
             let vis = new_cfg.nav_hud_capture_visible;
             state.nav_hud.set_capture_visible(vis);
+            state.hud_cheat_sheet.set_capture_visible(vis);
             if state.is_radar_active()
                 && let Ok(guard) = state.radar_map.lock()
                 && let Some(ref ctrl) = *guard

@@ -287,6 +287,8 @@ pub fn reset_config_section(state: &Arc<AppState>, section: &str) -> CoreResult<
             next.hotkey_route_next = def.hotkey_route_next;
             next.hotkey_route_stop = def.hotkey_route_stop;
             next.hotkey_nav_detour = def.hotkey_nav_detour;
+            next.hotkey_open_gui = def.hotkey_open_gui;
+            next.hotkey_cheat_sheet = def.hotkey_cheat_sheet;
             next.hotkey_suppress_conflicts = def.hotkey_suppress_conflicts;
             next.hotkey_profile_version = def.hotkey_profile_version;
         }

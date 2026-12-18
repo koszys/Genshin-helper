@@ -35,7 +35,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GWLP_USERDATA, GetClientRect, GetMessageW, GetWindowLongPtrW, HWND_BROADCAST,
     IDI_APPLICATION, KillTimer, LoadIconW, MB_ICONINFORMATION, MB_OK, MINMAXINFO, MSG,
     MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
-    SW_RESTORE, SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
+    SW_SHOW, SW_SHOWNORMAL, SetForegroundWindow, SetTimer, SetWindowLongPtrW,
     ShowWindow, TranslateMessage, UnregisterClassW, WINDOW_EX_STYLE, WM_APP, WM_CLOSE,
     WM_DESTROY, WM_GETMINMAXINFO, WM_NCCREATE, WM_SIZE, WM_TIMER, WNDCLASSW, WS_OVERLAPPEDWINDOW,
 };
@@ -87,12 +87,7 @@ pub fn open_or_focus(state: Arc<AppState>) {
     if guard.hwnd != 0 {
         let hwnd = HWND(guard.hwnd as *mut std::ffi::c_void);
         if unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)) }.as_bool() {
-            // SAFETY: Valid top-level window owned by our process.
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-                let _ = ShowWindow(hwnd, SW_SHOW);
-                let _ = SetForegroundWindow(hwnd);
-            }
+            let _ = gh_win32::capture::WindowFinder::focus_window(hwnd.0 as isize);
             return;
         }
         guard.hwnd = 0;
@@ -232,7 +227,9 @@ fn run_settings_window(state: Arc<AppState>) {
     };
 
     let _ = unsafe { ShowWindow(hwnd, SW_SHOW) };
-    let _ = unsafe { SetForegroundWindow(hwnd) };
+    if !gh_win32::capture::WindowFinder::focus_window(hwnd.0 as isize) {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
 
     if let Err(err) = init_webview2(hwnd, &ctx) {
         tracing::warn!("[SettingsGUI] WebView2 unavailable ({err}); falling back to config folder.");

@@ -899,6 +899,10 @@ fn build_offline_replay_state_with_ocr_cache(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
+        hud_cheat_sheet: Arc::new(gh_hud::cheat_sheet::HudCheatSheetOverlay::new_with_offset(
+            gh_hud::layered::OFFSCREEN_TEST_OFFSET,
+        )),
+        open_gui_cb: Mutex::new(None),
         audio: Arc::new(AudioFeedback::with_sink(false, 0, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),

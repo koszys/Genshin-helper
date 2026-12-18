@@ -366,6 +366,10 @@ async fn main() {
     let audio = Arc::new(AudioFeedback::new(cfg.audio_enabled, cfg.audio_volume));
     audio.set_cues(cfg.audio_cues);
     let hud_toast = Arc::new(HudToastOverlay::new());
+    let hud_cheat_sheet = Arc::new(gh_hud::cheat_sheet::HudCheatSheetOverlay::new());
+    if cfg.nav_hud_capture_visible && session_rec_spec.is_none() {
+        hud_cheat_sheet.set_capture_visible(true);
+    }
     if gh_hud::layered::is_hud_offscreen_env() {
         tracing::info!(
             "[Startup] HUD offscreen mode active (offset={:?})",
@@ -575,6 +579,10 @@ async fn main() {
             Duration::from_secs(6),
         ),
         hud_toast: Arc::clone(&hud_toast),
+        hud_cheat_sheet: Arc::clone(&hud_cheat_sheet),
+        open_gui_cb: Mutex::new(Some(Arc::new(|st| {
+            crate::settings_gui::open_or_focus(Arc::clone(st));
+        }))),
         audio: Arc::clone(&audio),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::clone(&hotkey_mgr),
@@ -1116,6 +1124,7 @@ async fn main() {
     state.mmap_overlay.close();
     state.nav_hud.close();
     state.hud_toast.close();
+    state.hud_cheat_sheet.close();
     if let Some(tray) = state
         .tray
         .lock()

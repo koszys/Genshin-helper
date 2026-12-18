@@ -1982,6 +1982,8 @@ impl DiagnosticManager {
             },
         });
         if let Some(m) = config_report.as_object_mut() {
+            m.insert("hotkey_open_gui".to_owned(), json!(cfg_snap.hotkey_open_gui));
+            m.insert("hotkey_cheat_sheet".to_owned(), json!(cfg_snap.hotkey_cheat_sheet));
             m.insert("audio_cues".to_owned(), cfg_snap.audio_cues.to_json_value());
         }
 
@@ -2741,6 +2743,8 @@ mod tests {
             "hotkey_route_next",
             "hotkey_route_stop",
             "hotkey_nav_detour",
+            "hotkey_open_gui",
+            "hotkey_cheat_sheet",
         ] {
             assert!(
                 cfg_rep.get(key).is_some(),

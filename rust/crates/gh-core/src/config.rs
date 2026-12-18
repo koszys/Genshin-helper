@@ -36,6 +36,8 @@ pub const DEFAULT_HOTKEY_ROUTE_PREV: &str = "alt+f5";
 pub const DEFAULT_HOTKEY_ROUTE_NEXT: &str = "alt+f6";
 pub const DEFAULT_HOTKEY_ROUTE_STOP: &str = "alt+f7";
 pub const DEFAULT_HOTKEY_NAV_DETOUR: &str = "alt+v";
+pub const DEFAULT_HOTKEY_OPEN_GUI: &str = "alt+f8";
+pub const DEFAULT_HOTKEY_CHEAT_SHEET: &str = "alt+k";
 pub const DEFAULT_RADAR_ZOOM: f64 = -0.45;
 pub const RADAR_ZOOM_MIN: f64 = -1.2;
 pub const RADAR_ZOOM_MAX: f64 = 2.8;
@@ -390,6 +392,8 @@ pub struct AppConfig {
     pub hotkey_route_next: String,
     pub hotkey_route_stop: String,
     pub hotkey_nav_detour: String,
+    pub hotkey_open_gui: String,
+    pub hotkey_cheat_sheet: String,
     /// Schema version for hotkey default migration (`2` = Shift-free left-hand defaults).
     pub hotkey_profile_version: u32,
     pub hotkey_suppress_conflicts: bool,
@@ -455,6 +459,8 @@ impl Default for AppConfig {
             hotkey_route_next: DEFAULT_HOTKEY_ROUTE_NEXT.to_owned(),
             hotkey_route_stop: DEFAULT_HOTKEY_ROUTE_STOP.to_owned(),
             hotkey_nav_detour: DEFAULT_HOTKEY_NAV_DETOUR.to_owned(),
+            hotkey_open_gui: DEFAULT_HOTKEY_OPEN_GUI.to_owned(),
+            hotkey_cheat_sheet: DEFAULT_HOTKEY_CHEAT_SHEET.to_owned(),
             hotkey_profile_version: CURRENT_HOTKEY_PROFILE_VERSION,
             hotkey_suppress_conflicts: true,
             audio_enabled: true,
@@ -534,6 +540,10 @@ impl AppConfig {
             parse_string_or(map.get("hotkey_route_stop"), &cfg.hotkey_route_stop);
         cfg.hotkey_nav_detour =
             parse_string_or(map.get("hotkey_nav_detour"), &cfg.hotkey_nav_detour);
+        cfg.hotkey_open_gui =
+            parse_string_or(map.get("hotkey_open_gui"), &cfg.hotkey_open_gui);
+        cfg.hotkey_cheat_sheet =
+            parse_string_or(map.get("hotkey_cheat_sheet"), &cfg.hotkey_cheat_sheet);
 
         // Migrate unmodified legacy v1 hotkey defaults (which used `Shift` = Genshin Sprint
         // and right-hand `K`/`N`) to the v2 left-hand `Alt`-only defaults, while preserving
@@ -690,6 +700,10 @@ impl AppConfig {
             non_empty_or(&self.hotkey_route_stop, DEFAULT_HOTKEY_ROUTE_STOP);
         self.hotkey_nav_detour =
             non_empty_or(&self.hotkey_nav_detour, DEFAULT_HOTKEY_NAV_DETOUR);
+        self.hotkey_open_gui =
+            non_empty_or(&self.hotkey_open_gui, DEFAULT_HOTKEY_OPEN_GUI);
+        self.hotkey_cheat_sheet =
+            non_empty_or(&self.hotkey_cheat_sheet, DEFAULT_HOTKEY_CHEAT_SHEET);
         if self.hotkey_profile_version < CURRENT_HOTKEY_PROFILE_VERSION {
             self.hotkey_profile_version = CURRENT_HOTKEY_PROFILE_VERSION;
         }
@@ -861,7 +875,7 @@ impl AppConfig {
 }
 
 /// Every hotkey binding in `cfg`, for duplicate checks.
-fn all_hotkeys(cfg: &AppConfig) -> [&str; 15] {
+fn all_hotkeys(cfg: &AppConfig) -> [&str; 17] {
     [
         &cfg.hotkey_debug,
         &cfg.hotkey_switch,
@@ -878,6 +892,8 @@ fn all_hotkeys(cfg: &AppConfig) -> [&str; 15] {
         &cfg.hotkey_route_next,
         &cfg.hotkey_route_stop,
         &cfg.hotkey_nav_detour,
+        &cfg.hotkey_open_gui,
+        &cfg.hotkey_cheat_sheet,
     ]
 }
 
@@ -1101,6 +1117,8 @@ mod tests {
         assert_eq!(cfg.hotkey_route_next, "alt+f6");
         assert_eq!(cfg.hotkey_route_stop, "alt+f7");
         assert_eq!(cfg.hotkey_nav_detour, "alt+v");
+        assert_eq!(cfg.hotkey_open_gui, "alt+f8");
+        assert_eq!(cfg.hotkey_cheat_sheet, "alt+k");
         assert!(!cfg.route_auto_pass_farm);
         assert!(!cfg.route_auto_detour_nearby);
         assert_eq!(cfg.hotkey_profile_version, CURRENT_HOTKEY_PROFILE_VERSION);

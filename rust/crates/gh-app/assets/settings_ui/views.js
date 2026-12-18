@@ -20,6 +20,8 @@ window.GH_VIEWS = (() => {
     route_next: ["Next Route Section", "Jumps to the next route section"],
     route_stop: ["Stop Route", "Stops the active navigation route"],
     switch: ["Quick Switch", "Toggles focus between Genshin Impact and Map"],
+    open_gui: ["Open Control Center", "Opens or focuses the Settings & Updates Control Center window"],
+    cheat_sheet: ["Binding Cheat Sheet", "Shows or hides the floating active keyboard & controller cheat sheet"],
     debug: ["Save Diagnostic Snapshot", "Captures a troubleshooting bundle to diagnostics/"]
   };
 

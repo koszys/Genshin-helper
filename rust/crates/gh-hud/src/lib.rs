@@ -3,6 +3,7 @@
 //!
 //! Acyclic dependency: depends ONLY on `gh-core` + `gh-win32`.
 
+pub mod cheat_sheet;
 pub mod diag_annotate;
 pub mod fonts;
 pub mod layered;
@@ -12,6 +13,10 @@ pub mod radar_map;
 pub(crate) mod star_dart;
 pub mod toast;
 
+pub use cheat_sheet::{
+    CheatSheetRow, CheatSheetScene, HudCheatSheetOverlay, compute_cheat_sheet_position,
+    compute_cheat_sheet_scale, render_cheat_sheet_pixmap,
+};
 pub use radar_map::{
     RADAR_LEASE_MS, RADAR_MAX_SIZE, RADAR_MIN_SIZE, RadarAssetSource, RadarEditPlaceholder,
     RadarLayoutCallback, RadarMapController, RadarPin, RadarRouteLeg, RadarScene, RadarTargetHint,

@@ -39,6 +39,7 @@ use gh_cv::locator::{LocateResult, MapLocator};
 use gh_cv::map_state::{MapScreenStateMachine, MapState};
 use gh_cv::minimap_tracker::HybridMinimapTracker;
 use gh_cv::view_tracker::ViewTransform;
+use gh_hud::cheat_sheet::{CheatSheetRow, CheatSheetScene, HudCheatSheetOverlay};
 use gh_hud::mmap_overlay::{
     MMapGuideScene, MMapOverlayController, MMapOverlayMode, parse_hex_rgba,
 };
@@ -99,6 +100,7 @@ pub const REPLAY_DISPATCHABLE_HOTKEYS: &[&str] = &[
     "route_prev",
     "route_next",
     "route_stop",
+    "cheat_sheet",
 ];
 
 pub fn is_replay_dispatchable_hotkey(action: &str) -> bool {
@@ -165,6 +167,8 @@ pub fn dispatch_hotkey_action(state: &Arc<AppState>, action: &str) {
         "route_prev" => state.handle_route_prev_hotkey(),
         "route_next" => state.handle_route_next_hotkey(),
         "route_stop" => state.handle_route_stop_hotkey(),
+        "open_gui" => state.handle_open_gui_hotkey(),
+        "cheat_sheet" => state.handle_cheat_sheet_hotkey(),
         _ => {}
     }
 }
@@ -212,6 +216,8 @@ pub struct UiFrameSnapshot {
     pub radar_enabled: bool,
     pub radar_active: bool,
     pub radar_edit_mode: bool,
+    #[serde(default)]
+    pub cheat_sheet_visible: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -501,6 +507,8 @@ pub fn get_hotkey_field(cfg: &AppConfig, action: &str) -> String {
         "route_prev" => cfg.hotkey_route_prev.clone(),
         "route_next" => cfg.hotkey_route_next.clone(),
         "route_stop" => cfg.hotkey_route_stop.clone(),
+        "open_gui" => cfg.hotkey_open_gui.clone(),
+        "cheat_sheet" => cfg.hotkey_cheat_sheet.clone(),
         _ => String::new(),
     }
 }
@@ -526,6 +534,8 @@ pub fn set_hotkey_field(cfg: &mut AppConfig, action: &str, new_hk: &str) -> bool
         "route_prev" => cfg.hotkey_route_prev = norm,
         "route_next" => cfg.hotkey_route_next = norm,
         "route_stop" => cfg.hotkey_route_stop = norm,
+        "open_gui" => cfg.hotkey_open_gui = norm,
+        "cheat_sheet" => cfg.hotkey_cheat_sheet = norm,
         _ => return false,
     }
     true
@@ -683,6 +693,8 @@ const RADAR_NEARBY_COVERAGE_INSIDE_FACTOR: f64 = 0.95;
 const RADAR_NEARBY_COVERAGE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
 const NEARBY_PINS_QUERY_LIMIT: usize = 40;
 
+pub type OpenGuiCallback = Arc<dyn Fn(&Arc<AppState>) + Send + Sync>;
+
 pub struct AppState {
     pub paths: AppPaths,
     pub config_path: PathBuf,
@@ -725,6 +737,8 @@ pub struct AppState {
     pub radar_screen_offset: (i32, i32),
     pub pin_icon_cache: PinIconCache,
     pub hud_toast: Arc<HudToastOverlay>,
+    pub hud_cheat_sheet: Arc<HudCheatSheetOverlay>,
+    pub open_gui_cb: Mutex<Option<OpenGuiCallback>>,
     pub audio: Arc<AudioFeedback>,
     pub tray: Mutex<Option<Arc<SystemTrayApp>>>,
     pub hotkey_mgr: Arc<UnifiedHotkeyManager>,
@@ -889,6 +903,7 @@ impl AppState {
             radar_enabled,
             radar_active: self.is_radar_active(),
             radar_edit_mode,
+            cheat_sheet_visible: self.hud_cheat_sheet.is_visible(),
         }
     }
 
@@ -3490,6 +3505,172 @@ impl AppState {
         self.nav_hud
             .set_hotkey_labels(Some(&mark), Some(&guide), Some(&layout));
         self.nav_hud.set_guide_next_hotkey_label(&guide_next);
+        self.refresh_cheat_sheet_if_open();
+    }
+
+    pub fn set_open_gui_handler(&self, cb: OpenGuiCallback) {
+        *self
+            .open_gui_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(cb);
+    }
+
+    fn cheat_sheet_action_label_key(action: &str) -> Option<&'static str> {
+        match action {
+            "nav_mark" => Some("cheat_sheet.act.nav_mark"),
+            "nav_undo" => Some("cheat_sheet.act.nav_undo"),
+            "nav_next" => Some("cheat_sheet.act.nav_next"),
+            "nav_guide" => Some("cheat_sheet.act.nav_guide"),
+            "nav_guide_next" => Some("cheat_sheet.act.nav_guide_next"),
+            "nav_unlock" => Some("cheat_sheet.act.nav_unlock"),
+            "nav_detour" => Some("cheat_sheet.act.nav_detour"),
+            "nav_layout" => Some("cheat_sheet.act.nav_layout"),
+            "nav_toggle" => Some("cheat_sheet.act.nav_toggle"),
+            "radar_toggle" => Some("cheat_sheet.act.radar_toggle"),
+            "route_prev" => Some("cheat_sheet.act.route_prev"),
+            "route_next" => Some("cheat_sheet.act.route_next"),
+            "route_stop" => Some("cheat_sheet.act.route_stop"),
+            "switch" => Some("cheat_sheet.act.switch"),
+            "open_gui" => Some("cheat_sheet.act.open_gui"),
+            "cheat_sheet" => Some("cheat_sheet.act.cheat_sheet"),
+            "debug" => Some("cheat_sheet.act.debug"),
+            _ => None,
+        }
+    }
+
+    pub fn build_cheat_sheet_scene(&self) -> CheatSheetScene {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+        let binding_mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        let raw_src = self.last_active_input.load(Ordering::Acquire);
+        let pad_connected = !snap.connected_controllers.is_empty();
+        let prefer_controller = match binding_mode.as_str() {
+            "controller" => cfg.gamepad.enabled,
+            "keyboard" | "both" => false,
+            _ => cfg.gamepad.enabled && (raw_src == 2 || (raw_src == 0 && pad_connected)),
+        };
+        let show_controller_col = cfg.gamepad.enabled || pad_connected;
+
+        let resolve_pad = |act: &str| -> String {
+            cfg.gamepad
+                .bindings
+                .get(act)
+                .map(|raw| raw.trim())
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| format_gamepad_combo_display(raw, style))
+                .unwrap_or_default()
+        };
+
+        let ordered_actions = [
+            "nav_mark",
+            "nav_undo",
+            "nav_next",
+            "nav_guide",
+            "nav_guide_next",
+            "nav_unlock",
+            "nav_detour",
+            "nav_layout",
+            "nav_toggle",
+            "radar_toggle",
+            "route_prev",
+            "route_next",
+            "route_stop",
+            "switch",
+            "open_gui",
+            "cheat_sheet",
+            "debug",
+        ];
+
+        let mut rows = Vec::with_capacity(ordered_actions.len());
+        for act in ordered_actions {
+            let label = Self::cheat_sheet_action_label_key(act)
+                .map(|k| t(k, &[]))
+                .unwrap_or_else(|| act.to_owned());
+            rows.push(CheatSheetRow {
+                action: act.to_owned(),
+                label,
+                kb_combo: self.hotkey_mgr.get_display_name(act),
+                pad_combo: resolve_pad(act),
+            });
+        }
+
+        let close_kb = self.hotkey_mgr.get_display_name("cheat_sheet");
+        let close_pad = if prefer_controller {
+            resolve_pad("cheat_sheet")
+        } else {
+            String::new()
+        };
+        let close_hk = if !close_pad.is_empty() && !close_kb.is_empty() {
+            format!("{close_kb} / {close_pad}")
+        } else if !close_pad.is_empty() {
+            close_pad
+        } else {
+            close_kb
+        };
+
+        let device_badge = if prefer_controller {
+            t("cheat_sheet.device.controller", &[])
+        } else {
+            t("cheat_sheet.device.kb", &[])
+        };
+
+        let anchor_rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+
+        CheatSheetScene {
+            title: t("cheat_sheet.title", &[]),
+            close_hint: t("cheat_sheet.hint", &[("hotkey", &close_hk)]),
+            col_action: t("cheat_sheet.col_action", &[]),
+            col_kb: t("cheat_sheet.col_kb", &[]),
+            col_pad: t("cheat_sheet.col_pad", &[]),
+            device_badge,
+            prefer_controller,
+            show_controller_col,
+            rows,
+            anchor_rect,
+        }
+    }
+
+    pub fn refresh_cheat_sheet_if_open(&self) {
+        if self.hud_cheat_sheet.is_visible() {
+            let scene = self.build_cheat_sheet_scene();
+            self.hud_cheat_sheet.update_if_visible(scene);
+        }
+    }
+
+    pub fn handle_open_gui_hotkey(self: &Arc<Self>) {
+        let cb = self
+            .open_gui_cb
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(cb) = cb {
+            cb(self);
+        }
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        let _ = self.hud_toast.show_toast(
+            &t("toast.open_gui.title", &[]),
+            &self.hotkey_mgr.get_display_name("open_gui"),
+            ToastKind::Info,
+            1200,
+            rect,
+        );
+        self.audio.play_cue(AudioCue::Nav, "info", false);
+    }
+
+    pub fn handle_cheat_sheet_hotkey(&self) {
+        let scene = self.build_cheat_sheet_scene();
+        let vis = self.hud_cheat_sheet.toggle(scene);
+        self.audio
+            .play_cue(AudioCue::Nav, if vis { "info" } else { "undo" }, false);
     }
 
     pub fn nav_flash(&self, key: &str, kind: HudPalette, duration_s: f64, args: &[(&str, &str)]) {
@@ -4039,6 +4220,7 @@ impl AppState {
                 .reset();
             self.pause_minimap_tracker("standby");
             self.nav_hud.hide();
+            self.hud_cheat_sheet.hide();
         }
         self.refresh_tray_state();
         active
@@ -4108,6 +4290,8 @@ impl AppState {
 
         if nav_changed {
             self.refresh_nav_hud_labels();
+        } else if !applied.is_empty() {
+            self.refresh_cheat_sheet_if_open();
         }
 
         if !applied.is_empty() {
@@ -6419,6 +6603,10 @@ fn make_test_state_full(
         hud_toast: Arc::new(HudToastOverlay::with_screen_offset(
             gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         )),
+        hud_cheat_sheet: Arc::new(HudCheatSheetOverlay::new_with_offset(
+            gh_hud::layered::OFFSCREEN_TEST_OFFSET,
+        )),
+        open_gui_cb: Mutex::new(None),
         audio: Arc::new(AudioFeedback::with_sink(false, 50, Arc::new(|_| {}))),
         tray: Mutex::new(None),
         hotkey_mgr: Arc::new(UnifiedHotkeyManager::new(false, None)),
@@ -7792,6 +7980,7 @@ mod tests {
 
                 state.nav_hud.close();
                 state.hud_toast.close();
+                state.hud_cheat_sheet.close();
                 state.guide_fetcher.stop();
                 state.audio.close();
                 state.capturer.close();

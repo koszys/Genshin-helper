@@ -68,7 +68,7 @@ pub const TAB_VISIBLE_TTL_SECS: f64 = 20.0;
 /// Upper bound on tracked tab ids (oldest entries are pruned first).
 pub const TAB_VISIBILITY_MAXLEN: usize = 16;
 
-pub const HOTKEY_ACTIONS: [&str; 15] = [
+pub const HOTKEY_ACTIONS: [&str; 17] = [
     "debug",
     "switch",
     "nav_mark",
@@ -84,6 +84,8 @@ pub const HOTKEY_ACTIONS: [&str; 15] = [
     "route_next",
     "route_stop",
     "nav_detour",
+    "open_gui",
+    "cheat_sheet",
 ];
 
 const HEADER_ALLOW_PRIVATE_NETWORK: HeaderName =
@@ -3258,6 +3260,8 @@ fn apply_standalone_hotkey(cfg: &mut AppConfig, action: &str, new_key: &str) -> 
         "route_next" => cfg.hotkey_route_next = norm.clone(),
         "route_stop" => cfg.hotkey_route_stop = norm.clone(),
         "nav_detour" => cfg.hotkey_nav_detour = norm.clone(),
+        "open_gui" => cfg.hotkey_open_gui = norm.clone(),
+        "cheat_sheet" => cfg.hotkey_cheat_sheet = norm.clone(),
         _ => return (false, String::new()),
     }
     (true, format_hotkey_display_name(&norm))
