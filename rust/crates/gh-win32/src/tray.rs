@@ -38,6 +38,7 @@ pub const ID_LAUNCH_BORDERLESS: u32 = 1006;
 pub const ID_SUPPORT: u32 = 1007;
 pub const ID_CHECK_UPDATE: u32 = 1008;
 pub const ID_STOP_SESSION_REC: u32 = 1009;
+pub const ID_OPEN_SETTINGS: u32 = 1010;
 
 const ICON_CONNECTED_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_connected.ico");
 const ICON_IDLE_BYTES: &[u8] = include_bytes!("../../../../assets/icons/tray_default.ico");
@@ -216,6 +217,11 @@ pub fn build_menu_items_with_update_state(
             is_separator: false,
         },
         TrayMenuItem {
+            cmd_id: ID_OPEN_SETTINGS,
+            label: t_lang("tray.menu.open_settings", lang, &[]),
+            is_separator: false,
+        },
+        TrayMenuItem {
             cmd_id: ID_OPEN_CONFIG,
             label: t_lang("tray.menu.open_config", lang, &[]),
             is_separator: false,
@@ -350,6 +356,7 @@ pub struct TrayCallbacks {
     pub on_toggle_engine: Option<TrayCallback>,
     pub on_open_map: Option<TrayCallback>,
     pub on_open_diagnostics: Option<TrayCallback>,
+    pub on_open_settings: Option<TrayCallback>,
     pub on_open_config_dir: Option<TrayCallback>,
     pub on_quit: Option<TrayCallback>,
     pub on_launch_borderless: Option<TrayCallback>,
@@ -623,6 +630,9 @@ unsafe extern "system" fn tray_wnd_proc(
                 }
                 ID_OPEN_DIAG => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_diagnostics.as_ref());
+                }
+                ID_OPEN_SETTINGS => {
+                    TrayShared::dispatch_cb(shared.callbacks.on_open_settings.as_ref());
                 }
                 ID_OPEN_CONFIG => {
                     TrayShared::dispatch_cb(shared.callbacks.on_open_config_dir.as_ref());
@@ -1018,8 +1028,8 @@ mod tests {
             let active_items = build_menu_items(true, lang);
             let paused_items = build_menu_items(false, lang);
 
-            assert_eq!(active_items.len(), 11);
-            assert_eq!(paused_items.len(), 11);
+            assert_eq!(active_items.len(), 12);
+            assert_eq!(paused_items.len(), 12);
 
             assert_eq!(active_items[0].cmd_id, ID_TOGGLE_ENGINE);
             assert_ne!(active_items[0].label, paused_items[0].label);
@@ -1030,7 +1040,7 @@ mod tests {
                 .enumerate()
                 .filter_map(|(i, it)| it.is_separator.then_some(i))
                 .collect();
-            assert_eq!(seps, vec![3, 6, 9]);
+            assert_eq!(seps, vec![3, 7, 10]);
 
             assert!(active_items.iter().any(|i| i.cmd_id == ID_CHECK_UPDATE));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_SUPPORT));
@@ -1038,6 +1048,7 @@ mod tests {
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_MAP));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_LAUNCH_BORDERLESS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_DIAG));
+            assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_SETTINGS));
             assert!(active_items.iter().any(|i| i.cmd_id == ID_OPEN_CONFIG));
 
             let upd_items = build_menu_items_with_update(true, lang, Some("v5.8.0"));

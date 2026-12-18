@@ -28,6 +28,8 @@ md-5 = "0.10"
 
 # gh-win32
 windows = "0.62"
+windows-core = "0.62"
+webview2-com = "0.39"
 
 # gh-net
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "io-util", "fs", "signal"] }

@@ -16,6 +16,7 @@
   "tray.menu.language_vi": "Tiếng Việt (Vietnamese)",
   "tray.menu.language_en": "English",
   "tray.menu.open_diag": "Open Diagnostics Folder",
+  "tray.menu.open_settings": "Settings & Updates...",
   "tray.menu.open_config": "Open Config Folder",
   "tray.menu.check_update": "Check for Updates (SHA-256)",
   "tray.menu.update_available": "Update Now to v{latest} (SHA-256)",

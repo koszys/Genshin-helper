@@ -16,6 +16,7 @@
   "tray.menu.language_vi": "Tiếng Việt (Вьетнамский)",
   "tray.menu.language_en": "English (Английский)",
   "tray.menu.open_diag": "Открыть папку диагностики",
+  "tray.menu.open_settings": "Настройки и обновления...",
   "tray.menu.open_config": "Открыть папку настроек",
   "tray.menu.check_update": "Проверить обновления (SHA-256)",
   "tray.menu.update_available": "Обновить до v{latest} (SHA-256)",
