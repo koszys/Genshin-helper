@@ -176,7 +176,22 @@
       onResetSection: async (section) => {
         try {
           const res = await invoke("reset_section", { section });
-          applySnapshot(res.snapshot);
+          state.conflictsPreview = null;
+          applySnapshot(res.snapshot, false);
+          setToast(i18n.t("footer.reset"), "ok");
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onRefreshSnapshot: async () => {
+        try {
+          await refreshSnapshot(true);
+        } catch (_) {}
+      },
+      onActivateSafeGamepadPreset: async () => {
+        try {
+          const res = await invoke("activate_gamepad_safe_preset", {});
+          applySnapshot(res.snapshot, false);
           setToast(i18n.t("footer.clean"), "ok");
         } catch (err) {
           setToast(err.message, "err");
@@ -303,4 +318,13 @@
   });
 
   refreshSnapshot(false).catch((err) => setToast(err.message, "err"));
+
+  setInterval(() => {
+    if (state.activeTab !== "gamepad") return;
+    const ae = document.activeElement;
+    if (ae && dom.mainScroll.contains(ae) && ["INPUT", "SELECT", "TEXTAREA"].includes(ae.tagName)) {
+      return;
+    }
+    refreshSnapshot(true).catch(() => {});
+  }, 2000);
 })();

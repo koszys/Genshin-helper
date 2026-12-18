@@ -24,10 +24,23 @@ window.GH_VIEWS = (() => {
   };
 
   function renderGeneral(ctx) {
-    const { draft, patchDraft, snapshot } = ctx;
+    const { draft, patchDraft, snapshot, onResetSection } = ctx;
     const t = (k) => window.GH_UI_I18N.t(k);
     return [
-      createViewHeader(t("nav.general"), "Synchronization, map overlays, routing automation, and network ports."),
+      createViewHeader(t("nav.general"), "Synchronization, map overlays, routing automation, and network ports.", [
+        el("button", {
+          type: "button",
+          class: "btn btn--sm",
+          text: t("btn.reset_section"),
+          on: { click: () => onResetSection("general") }
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn--sm btn--danger",
+          text: t("btn.reset_all"),
+          on: { click: () => onResetSection("all") }
+        })
+      ]),
       createCard({
         title: "Core Tracking & Localization",
         subtitle: "Instant hot-reload applied across HUD, Tray, and Web Map.",
@@ -131,10 +144,17 @@ window.GH_VIEWS = (() => {
   }
 
   function renderHudRadar(ctx) {
-    const { draft, patchDraft } = ctx;
+    const { draft, patchDraft, onResetSection } = ctx;
     const t = (k) => window.GH_UI_I18N.t(k);
     return [
-      createViewHeader(t("nav.hud"), "In-game transparent Mini-HUD compass, Spot Guide cards, and 60fps Live Radar."),
+      createViewHeader(t("nav.hud"), "In-game transparent Mini-HUD compass, Spot Guide cards, and 60fps Live Radar.", [
+        el("button", {
+          type: "button",
+          class: "btn btn--sm",
+          text: t("btn.reset_section"),
+          on: { click: () => onResetSection("hud_radar") }
+        })
+      ]),
       createCard({
         title: "Mini-HUD Navigator",
         rows: [
@@ -350,12 +370,22 @@ window.GH_VIEWS = (() => {
     ];
   }
 
+  function formatControllerLabel(ctrl) {
+    if (!ctrl || typeof ctrl !== "object") return "Controller";
+    const fam = String(ctrl.glyph_family || "xbox").toUpperCase();
+    const backend = ctrl.backend === "rawinput_hid" ? "RawInput HID" : "XInput";
+    const slotPart = typeof ctrl.slot === "number" ? ` Slot ${ctrl.slot + 1}` : "";
+    const vidPid = ctrl.vid_pid ? ` · ${ctrl.vid_pid}` : "";
+    return `${fam} (${backend}${slotPart}${vidPid})`;
+  }
+
   function renderGamepad(ctx) {
-    const { draft, patchDraft, snapshot, onResetSection } = ctx;
-    const t = (k) => window.GH_UI_I18N.t(k);
+    const { draft, patchDraft, snapshot, onResetSection, onRefreshSnapshot, onActivateSafeGamepadPreset } = ctx;
+    const t = (k, v) => window.GH_UI_I18N.t(k, v);
     const gp = draft.gamepad || {};
     const gpStatus = snapshot.gamepad_status || {};
     const bindings = gp.bindings || {};
+    const controllers = Array.isArray(gpStatus.connected_controllers) ? gpStatus.connected_controllers : [];
 
     const patchGp = (sub) => patchDraft({ gamepad: { ...gp, ...sub, user_configured: true } });
     const patchBinding = (act, val) => patchGp({ bindings: { ...bindings, [act]: val.trim().toLowerCase() } });
@@ -381,12 +411,29 @@ window.GH_VIEWS = (() => {
       ]);
     });
 
-    const connText = gpStatus.connected_count > 0
-      ? `Connected: ${(gpStatus.connected_names || []).join(", ")}`
-      : "No controller detected right now";
+    const controllerNames = controllers.map(formatControllerLabel);
+    const connText = controllers.length > 0
+      ? t("gp.connected", { count: controllers.length, list: controllerNames.join(", ") })
+      : t("gp.none");
 
     return [
       createViewHeader(t("nav.gamepad"), connText, [
+        el("span", {
+          class: `badge-pill ${controllers.length > 0 ? "badge-pill--ok" : "badge-pill--warn"}`,
+          text: controllers.length > 0 ? `${controllers.length} Detected` : "0 Detected"
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn--sm",
+          text: t("gp.refresh"),
+          on: { click: () => onRefreshSnapshot() }
+        }),
+        el("button", {
+          type: "button",
+          class: "btn btn--sm btn--primary",
+          text: t("gp.safe_preset"),
+          on: { click: () => onActivateSafeGamepadPreset() }
+        }),
         el("button", {
           type: "button",
           class: "btn btn--sm",
@@ -451,7 +498,7 @@ window.GH_VIEWS = (() => {
   function renderUpdates(ctx) {
     const {
       draft, snapshot, repoFetchResult, repoBusy, buildLog,
-      onAppUpdateAction, onRepoAction
+      onAppUpdateAction, onRepoAction, onResetSection
     } = ctx;
     const t = (k) => window.GH_UI_I18N.t(k);
     const upd = snapshot.app_update || {};
@@ -670,7 +717,14 @@ window.GH_VIEWS = (() => {
     }
 
     return [
-      createViewHeader(t("nav.updates"), "Official verified releases for daily updates, plus repository main sync in Dev mode."),
+      createViewHeader(t("nav.updates"), "Official verified releases for daily updates, plus repository main sync in Dev mode.", [
+        el("button", {
+          type: "button",
+          class: "btn btn--sm",
+          text: t("btn.reset_section"),
+          on: { click: () => onResetSection("updates") }
+        })
+      ]),
       createCard({
         title: t("updates.releases_title"),
         subtitle: t("updates.releases_sub"),

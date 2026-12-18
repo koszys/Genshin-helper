@@ -51,6 +51,12 @@ pub fn handle_bridge_request(state: &Arc<AppState>, raw_json: &str) -> Value {
                 .unwrap_or("");
             reset_config_section(state, section)
         }
+        "activate_gamepad_safe_preset" => {
+            let old_cfg = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let mut next = old_cfg.clone();
+            next.gamepad.activate_safe_defaults();
+            commit_and_apply_config(state, &old_cfg, next)
+        }
         "check_hotkey_conflicts" => check_hotkey_conflicts_preview(state, &payload),
         "test_audio" => test_audio_preview(state, &payload),
         "app_update" => state.handle_app_update_command(&payload),
@@ -209,6 +215,18 @@ pub fn reset_config_section(state: &Arc<AppState>, section: &str) -> CoreResult<
         "all" => {
             next = def;
         }
+        "general" => {
+            next.language = def.language;
+            next.auto_sync_m = def.auto_sync_m;
+            next.minimap_tracking = def.minimap_tracking;
+            next.mmap_overlay_mode = def.mmap_overlay_mode;
+            next.chest_search_radius = def.chest_search_radius;
+            next.route_auto_pass_farm = def.route_auto_pass_farm;
+            next.route_auto_detour_nearby = def.route_auto_detour_nearby;
+            next.ws_port = def.ws_port;
+            next.lan_companion_enabled = def.lan_companion_enabled;
+            next.lan_companion_port = def.lan_companion_port;
+        }
         "hotkeys" => {
             next.hotkey_debug = def.hotkey_debug;
             next.hotkey_switch = def.hotkey_switch;
@@ -247,6 +265,11 @@ pub fn reset_config_section(state: &Arc<AppState>, section: &str) -> CoreResult<
         }
         "gamepad" => {
             next.gamepad = GamepadConfig::default();
+        }
+        "updates" => {
+            next.app_update_mode = def.app_update_mode;
+            next.auto_check_app_updates = def.auto_check_app_updates;
+            next.hoyolab_sync = def.hoyolab_sync;
         }
         other => {
             return Err(CoreError::InvalidArgument(format!(
@@ -867,6 +890,62 @@ mod tests {
         );
         assert_eq!(pulled["ok"], true, "pulled: {pulled}");
         assert!(work_dir.join("README.md").is_file());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn reset_sections_and_all_restore_exact_defaults_and_safe_gamepad_preset_works() {
+        let root = temp_root("reset_sections");
+        let state = make_test_state(&root);
+        let def = AppConfig::default();
+
+        // Customize fields across sections
+        let dirty = handle_bridge_request(
+            &state,
+            r#"{
+                "id": 10,
+                "cmd": "save_config",
+                "payload": {
+                    "language": "ja",
+                    "chest_search_radius": 75.0,
+                    "radar_enabled": true,
+                    "audio_volume": 88,
+                    "app_update_mode": "off",
+                    "hotkey_nav_mark": "ctrl+k",
+                    "gamepad": { "enabled": true, "user_configured": true, "stick_deadzone": 0.45 }
+                }
+            }"#,
+        );
+        assert_eq!(dirty["ok"], true);
+
+        // Reset general preserves audio/hotkeys
+        let r_gen = handle_bridge_request(
+            &state,
+            r#"{"id": 11, "cmd": "reset_section", "payload": {"section": "general"}}"#,
+        );
+        assert_eq!(r_gen["ok"], true);
+        let cfg_gen = state.config.read().unwrap().clone();
+        assert_eq!(cfg_gen.language, def.language);
+        assert!((cfg_gen.chest_search_radius - def.chest_search_radius).abs() < 1e-6);
+        assert_eq!(cfg_gen.audio_volume, 88);
+
+        // Activate safe preset
+        let gp_preset = handle_bridge_request(
+            &state,
+            r#"{"id": 12, "cmd": "activate_gamepad_safe_preset", "payload": {}}"#,
+        );
+        assert_eq!(gp_preset["ok"], true);
+        assert!(state.config.read().unwrap().gamepad.enabled);
+        assert!(!state.config.read().unwrap().gamepad.bindings.is_empty());
+
+        // Reset all restores AppConfig::default() completely
+        let r_all = handle_bridge_request(
+            &state,
+            r#"{"id": 13, "cmd": "reset_section", "payload": {"section": "all"}}"#,
+        );
+        assert_eq!(r_all["ok"], true);
+        assert_eq!(*state.config.read().unwrap(), def);
 
         let _ = std::fs::remove_dir_all(&root);
     }
