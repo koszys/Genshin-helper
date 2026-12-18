@@ -382,6 +382,7 @@ struct TrayMutableState {
     nid_added: bool,
     icons: HashMap<TrayState, (isize, bool)>,
     taskbar_created_msg: u32,
+    open_settings_msg: u32,
 }
 
 impl TrayMutableState {
@@ -585,11 +586,15 @@ unsafe extern "system" fn tray_wnd_proc(
     // SAFETY: `TrayShared` stays alive for the whole lifetime of the message loop.
     let shared = unsafe { &*ptr };
 
-    let taskbar_msg = shared
-        .inner
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .taskbar_created_msg;
+    let (taskbar_msg, open_settings_msg) = {
+        let g = shared.inner.lock().unwrap_or_else(|e| e.into_inner());
+        (g.taskbar_created_msg, g.open_settings_msg)
+    };
+
+    if open_settings_msg != 0 && msg == open_settings_msg {
+        TrayShared::dispatch_cb(shared.callbacks.on_open_settings.as_ref());
+        return LRESULT(0);
+    }
 
     if taskbar_msg != 0 && msg == taskbar_msg {
         shared.apply_notify_icon(hwnd, NIM_ADD);
@@ -734,6 +739,7 @@ impl SystemTrayApp {
                     nid_added: false,
                     icons: HashMap::new(),
                     taskbar_created_msg: 0,
+                    open_settings_msg: 0,
                 }),
                 ready_cv: Condvar::new(),
                 callbacks,
@@ -746,9 +752,11 @@ impl SystemTrayApp {
     fn ui_thread_main(shared: Arc<TrayShared>) {
         // SAFETY: Registering Explorer's `TaskbarCreated` broadcast message for tray icon recovery.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        let open_settings_msg = unsafe { RegisterWindowMessageW(w!("GenshinHelper_OpenSettings")) };
         {
             let mut guard = shared.inner.lock().expect("tray state lock poisoned");
             guard.taskbar_created_msg = taskbar_created;
+            guard.open_settings_msg = open_settings_msg;
         }
 
         let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {

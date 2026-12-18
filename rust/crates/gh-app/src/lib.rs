@@ -15,6 +15,7 @@ pub mod minimap_recorder;
 pub mod mmap_guide;
 pub mod mmap_view;
 pub mod session_recorder;
+pub mod settings_gui;
 pub mod settings_gui_bridge;
 pub mod state;
 pub mod tracking_loop;

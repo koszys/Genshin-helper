@@ -17,6 +17,7 @@ use gh_app::session_recorder::{
     DEFAULT_SESSION_FPS, SessionCodec, SessionRecorder, SessionRecorderConfig,
     validate_ffmpeg_path,
 };
+use gh_app::settings_gui;
 use gh_app::state::{
     AppState, GameState, HotkeySuppressContext, NavMarkConfirm, RouteState,
     TrackingPerfCounters, WINDOW_TITLES, get_hotkey_field,
@@ -78,6 +79,10 @@ pub struct CliArgs {
     /// Start silently in background tray
     #[arg(long)]
     pub minimized: bool,
+
+    /// Open the Desktop Settings & Updates window on startup (or focus existing instance)
+    #[arg(long, visible_alias = "gui")]
+    pub settings: bool,
 
     /// Sync/hydrate HoYoLAB map datasets into the data directory and exit
     #[arg(long)]
@@ -256,6 +261,9 @@ async fn main() {
         match SingleInstanceMutex::acquire_for_port(cfg.ws_port) {
             Ok(Some(g)) => Some(g),
             Ok(None) => {
+                if args.settings {
+                    settings_gui::signal_existing_settings_window();
+                }
                 tracing::info!("Another GenshinHelper instance is already running. Exiting.");
                 return;
             }
@@ -843,6 +851,7 @@ async fn main() {
     if !args.no_tray {
         let st_toggle = Arc::clone(&state);
         let st_diag = Arc::clone(&state);
+        let st_settings = Arc::clone(&state);
         let st_cfg = Arc::clone(&state);
         let st_quit = Arc::clone(&state);
         let st_borderless = Arc::clone(&state);
@@ -868,6 +877,9 @@ async fn main() {
                 on_open_diagnostics: Some(Arc::new(move || {
                     let _ = std::fs::create_dir_all(&st_diag.paths.diagnostics_dir);
                     open_shell_target(&st_diag.paths.diagnostics_dir.to_string_lossy());
+                })),
+                on_open_settings: Some(Arc::new(move || {
+                    settings_gui::open_or_focus(Arc::clone(&st_settings));
                 })),
                 on_open_config_dir: Some(Arc::new(move || {
                     let dir = st_cfg.config_path.parent().unwrap_or(st_cfg.paths.config_dir());
@@ -1002,6 +1014,10 @@ async fn main() {
             });
     }
 
+    if args.settings && !args.no_tray {
+        settings_gui::open_or_focus(Arc::clone(&state));
+    }
+
     if !args.minimized {
         tracing::info!(
             "GenshinHelper v{} ready on http://{}:{}",
@@ -1082,6 +1098,7 @@ async fn main() {
         });
 
     state.updater.cancel_download();
+    settings_gui::close_window();
     state.shutdown_radar();
     state.mmap_overlay.close();
     state.nav_hud.close();
