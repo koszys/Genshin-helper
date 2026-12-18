@@ -53,7 +53,7 @@ use gh_win32::tray::{SystemTrayApp, TrayCallbacks};
 use gh_win32::win_ocr::WindowsOcrService;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
@@ -528,6 +528,7 @@ async fn main() {
                     srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), act);
                 }
                 gh_app::dispatch_hotkey_action(&st, act);
+                st.record_active_input_source(true);
             }
         }),
     );
@@ -551,6 +552,8 @@ async fn main() {
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
         last_connected_toast: Mutex::new(None),
+        last_controller_toast: Mutex::new(None),
+        last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((minimap_tracker, 0.0))),
         locator: Some(locator),
@@ -632,6 +635,7 @@ async fn main() {
                 {
                     srec.record_hotkey_event(st.start_instant.elapsed().as_secs_f64(), &act_owned);
                 }
+                st.record_active_input_source(false);
                 gh_app::dispatch_hotkey_action(&st, &act_owned);
             }),
             enabled,
@@ -643,9 +647,17 @@ async fn main() {
     gamepad_mgr.set_foreground_check(Arc::new(move || st_gp_fg.is_foreground_for_gamepad()));
     let st_gp_conn = Arc::clone(&state);
     gamepad_mgr.set_on_controller_connected(Arc::new(move || {
-        let _ = st_gp_conn.maybe_auto_enable_gamepad_on_controller_connect();
+        st_gp_conn.on_controller_hardware_connected();
     }));
     gamepad_mgr.start();
+    let has_init_pad = !state
+        .gamepad_mgr
+        .telemetry_snapshot()
+        .connected_controllers
+        .is_empty();
+    state
+        .last_active_input
+        .store(if has_init_pad { 2 } else { 1 }, Ordering::Release);
     state.refresh_nav_hud_labels();
     state.init_route_persistence();
     state.maybe_spawn_route_guide_enrichment();

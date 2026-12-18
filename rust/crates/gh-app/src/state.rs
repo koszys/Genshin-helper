@@ -75,7 +75,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
@@ -702,6 +702,8 @@ pub struct AppState {
     pub nav_mark_confirm: Mutex<NavMarkConfirm>,
     pub last_bcast_active_target_sig: Mutex<String>,
     pub last_connected_toast: Mutex<Option<(String, Instant)>>,
+    pub last_controller_toast: Mutex<Option<Instant>>,
+    pub last_active_input: AtomicU8,
     pub community_download_active: std::sync::atomic::AtomicUsize,
     pub tracker: Mutex<Option<(HybridMinimapTracker, f64)>>,
     pub locator: Option<Arc<MapLocator>>,
@@ -3361,22 +3363,118 @@ impl AppState {
         cleared
     }
 
-    pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
-        let gp_cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).gamepad.clone();
-        let snap = self.gamepad_mgr.telemetry_snapshot();
-        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+    pub fn record_active_input_source(&self, is_controller: bool) {
+        let next = if is_controller { 2u8 } else { 1u8 };
+        let prev = self.last_active_input.swap(next, Ordering::AcqRel);
+        if prev != next {
+            self.refresh_nav_hud_labels();
+        }
+    }
 
-        let resolve = |act: &str| -> String {
-            if gp_cfg.enabled
-                && let Some(raw) = gp_cfg.bindings.get(act)
-                && !raw.trim().is_empty()
-            {
-                let disp = format_gamepad_combo_display(raw, style);
-                if !disp.is_empty() {
-                    return disp;
+    pub fn resolved_input_mode_label(&self) -> &'static str {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        match mode.as_str() {
+            "keyboard" => "keyboard",
+            "controller" => {
+                if cfg.gamepad.enabled {
+                    "controller"
+                } else {
+                    "keyboard"
                 }
             }
-            self.hotkey_mgr.get_display_name(act)
+            "both" => {
+                if cfg.gamepad.enabled {
+                    "both"
+                } else {
+                    "keyboard"
+                }
+            }
+            _ => {
+                if !cfg.gamepad.enabled {
+                    return "keyboard";
+                }
+                let src = self.last_active_input.load(Ordering::Acquire);
+                let connected = !self
+                    .gamepad_mgr
+                    .telemetry_snapshot()
+                    .connected_controllers
+                    .is_empty();
+                match src {
+                    1 => "keyboard",
+                    2 if connected => "controller",
+                    2 => "keyboard",
+                    _ => {
+                        if connected {
+                            "controller"
+                        } else {
+                            "keyboard"
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn resolve_nav_hud_labels(&self) -> (String, String, String, String) {
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let gp_cfg = cfg.gamepad;
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let style = GamepadGlyphStyle::from_str_lossy(&snap.detected_glyph_style);
+        let binding_mode = cfg.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        let raw_src = self.last_active_input.load(Ordering::Acquire);
+
+        let use_controller = match binding_mode.as_str() {
+            "keyboard" => false,
+            "controller" => gp_cfg.enabled,
+            "both" => false,
+            _ => {
+                if !gp_cfg.enabled || raw_src == 1 {
+                    false
+                } else if raw_src == 2 {
+                    if snap.connected_controllers.is_empty() {
+                        let _ = self
+                            .last_active_input
+                            .compare_exchange(2, 1, Ordering::AcqRel, Ordering::Relaxed);
+                        false
+                    } else {
+                        true
+                    }
+                } else {
+                    true
+                }
+            }
+        };
+
+        let resolve_gp = |act: &str| -> Option<String> {
+            if !gp_cfg.enabled {
+                return None;
+            }
+            let raw = gp_cfg.bindings.get(act)?;
+            if raw.trim().is_empty() {
+                return None;
+            }
+            let disp = format_gamepad_combo_display(raw, style);
+            if disp.is_empty() { None } else { Some(disp) }
+        };
+
+        let resolve = |act: &str| -> String {
+            let kb = self.hotkey_mgr.get_display_name(act);
+            if binding_mode == "both" {
+                if let Some(gp) = resolve_gp(act)
+                    && !gp.eq_ignore_ascii_case(&kb)
+                {
+                    if kb.is_empty() {
+                        return gp;
+                    }
+                    return format!("{kb} / {gp}");
+                }
+                return kb;
+            }
+            if use_controller && let Some(gp) = resolve_gp(act) {
+                return gp;
+            }
+            kb
         };
 
         (
@@ -4105,6 +4203,52 @@ impl AppState {
         status_json
     }
 
+    pub fn on_controller_hardware_connected(self: &Arc<Self>) {
+        let snap = self.gamepad_mgr.telemetry_snapshot();
+        let count = snap.connected_controllers.len();
+        let _ = self.maybe_auto_enable_gamepad_with_count(count);
+        if count == 0 {
+            return;
+        }
+        self.record_active_input_source(true);
+        let cfg = self.config.read().unwrap_or_else(|e| e.into_inner()).clone();
+        if !cfg.gamepad.enabled {
+            return;
+        }
+        let now = Instant::now();
+        {
+            let mut guard = self
+                .last_controller_toast
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(prev) = *guard
+                && now.saturating_duration_since(prev).as_secs_f64() < 5.0
+            {
+                return;
+            }
+            *guard = Some(now);
+        }
+        let (mark_lbl, guide_lbl, _, _) = self.resolve_nav_hud_labels();
+        let glyph_name = match snap.detected_glyph_style.as_str() {
+            "playstation" => "PlayStation",
+            "nintendo" => "Nintendo",
+            _ => "Xbox",
+        };
+        let subtitle = if !mark_lbl.is_empty() && !guide_lbl.is_empty() {
+            format!("{glyph_name} · {mark_lbl} / {guide_lbl}")
+        } else {
+            glyph_name.to_owned()
+        };
+        let title = gh_core::i18n::t("toast.controller_connected.title", &[]);
+        let rect = self
+            .game_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .rect;
+        self.hud_toast
+            .show_toast(&title, &subtitle, ToastKind::Success, 2600, rect);
+    }
+
     pub fn maybe_auto_enable_gamepad_on_controller_connect(self: &Arc<Self>) -> bool {
         let count = self.gamepad_mgr.telemetry_snapshot().connected_controllers.len();
         self.maybe_auto_enable_gamepad_with_count(count)
@@ -4316,11 +4460,7 @@ impl AppState {
             self.prefetch_map_locales_for_lang(&resolved);
         }
         self.refresh_last_sync_localization(&resolved);
-        self.nav_hud.set_hotkey_labels(
-            Some(&self.hotkey_mgr.get_display_name("nav_mark")),
-            Some(&self.hotkey_mgr.get_display_name("nav_guide")),
-            Some(&self.hotkey_mgr.get_display_name("nav_layout")),
-        );
+        self.refresh_nav_hud_labels();
         self.nav_hud.set_language(Some(&resolved));
 
         if let Some(ref tgt) = cur_target
@@ -6249,6 +6389,8 @@ fn make_test_state_full(
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
         last_bcast_active_target_sig: Mutex::new(String::new()),
         last_connected_toast: Mutex::new(None),
+        last_controller_toast: Mutex::new(None),
+        last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(None),
         locator: None,
@@ -8127,6 +8269,35 @@ mod tests {
         state.set_gamepad(&json!({ "enabled": false })).unwrap();
         let (kb_mark, _, _, _) = state.resolve_nav_hud_labels();
         assert_ne!(kb_mark, "R3 + □");
+
+        // Binding modes ("keyboard", "controller", "both") + active input switch.
+        state
+            .set_gamepad(&json!({
+                "enabled": true,
+                "glyph_style": "playstation",
+                "preset": "safe",
+            }))
+            .unwrap();
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "both".to_owned();
+        });
+        let (both_mark, _, _, _) = state.resolve_nav_hud_labels();
+        assert!(
+            both_mark.contains(" / R3 + □"),
+            "expected paired keyboard + controller label, got {both_mark}"
+        );
+
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "keyboard".to_owned();
+        });
+        let (forced_kb, _, _, _) = state.resolve_nav_hud_labels();
+        assert!(!forced_kb.contains("R3 +"));
+
+        let _ = state.mutate_and_save_config(|c| {
+            c.nav_hud_binding_mode = "auto".to_owned();
+        });
+        state.record_active_input_source(false);
+        assert_eq!(state.resolved_input_mode_label(), "keyboard");
 
         let _ = std::fs::remove_dir_all(&root);
     }

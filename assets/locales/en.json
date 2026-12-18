@@ -104,6 +104,7 @@
   "mmap.fallback_pick_map": "Pick map: {map}",
   "toast.synced.title": "Position Synced",
   "toast.map_connected.title": "Map Connected",
+  "toast.controller_connected.title": "Controller Connected",
   "toast.marked.title": "Marked: {name}",
   "toast.already_marked.title": "Already Marked",
   "toast.no_nearby.title": "No nearby pin (< {radius}m)",

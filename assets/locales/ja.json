@@ -104,6 +104,7 @@
   "mmap.fallback_pick_map": "マップを選択: {map}",
   "toast.synced.title": "位置を同期しました",
   "toast.map_connected.title": "マップ接続完了",
+  "toast.controller_connected.title": "コントローラー接続完了",
   "toast.marked.title": "標記済み: {name}",
   "toast.already_marked.title": "すでに標記済みです",
   "toast.no_nearby.title": "近くにピンがありません (< {radius}m)",

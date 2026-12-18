@@ -137,11 +137,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             state.prefetch_map_locales_for_lang(&resolved);
         }
         state.refresh_last_sync_localization(&resolved);
-        state.nav_hud.set_hotkey_labels(
-            Some(&state.hotkey_mgr.get_display_name("nav_mark")),
-            Some(&state.hotkey_mgr.get_display_name("nav_guide")),
-            Some(&state.hotkey_mgr.get_display_name("nav_layout")),
-        );
+        state.refresh_nav_hud_labels();
         state.nav_hud.set_language(Some(&resolved));
 
         if let Some(ref tgt) = cur_target
@@ -268,10 +264,15 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
 
     let gp_changed = new_cfg.gamepad != old_cfg.gamepad;
     let gp_safe_changed = new_cfg.gamepad.hud_safe_area != old_cfg.gamepad.hud_safe_area;
+    let binding_mode_changed = new_cfg.nav_hud_binding_mode != old_cfg.nav_hud_binding_mode;
     let next_gp = new_cfg.gamepad.clone();
 
     *state.config.write().expect("config lock poisoned") = new_cfg.clone();
     state.server.update_config(new_cfg);
+
+    if binding_mode_changed && !gp_changed {
+        state.refresh_nav_hud_labels();
+    }
 
     if gp_changed {
         state.gamepad_mgr.update_config(next_gp.clone());

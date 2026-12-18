@@ -11,6 +11,7 @@ use std::path::Path;
 
 pub const VALID_LANGUAGES: [&str; 5] = ["auto", "vi", "en", "ja", "ru"];
 pub const VALID_GUIDE_ZOOM_MODES: [&str; 3] = ["cycle", "compact", "large"];
+pub const VALID_HUD_BINDING_MODES: [&str; 4] = ["auto", "keyboard", "controller", "both"];
 pub const VALID_MMAP_OVERLAY_MODES: [&str; 3] = ["full", "minimal", "off"];
 pub const VALID_AUTO_UPDATE_MODES: [&str; 3] = ["auto_download", "notify_only", "off"];
 pub const VALID_APP_UPDATE_MODES: [&str; 3] = ["auto", "notify", "off"];
@@ -408,6 +409,7 @@ pub struct AppConfig {
     pub nav_hud_position: String,
     pub nav_hud_custom_pos: Option<[f64; 2]>,
     pub nav_hud_guide_zoom_mode: String,
+    pub nav_hud_binding_mode: String,
     pub mmap_overlay_mode: String,
     /// Opt-in Native Floating Live Radar Map (`false` by default = strict zero-overhead).
     pub radar_enabled: bool,
@@ -469,6 +471,7 @@ impl Default for AppConfig {
             nav_hud_position: "under_minimap".to_owned(),
             nav_hud_custom_pos: None,
             nav_hud_guide_zoom_mode: "cycle".to_owned(),
+            nav_hud_binding_mode: "auto".to_owned(),
             mmap_overlay_mode: "full".to_owned(),
             radar_enabled: false,
             radar_rect: None,
@@ -618,6 +621,10 @@ impl AppConfig {
             map.get("nav_hud_guide_zoom_mode"),
             &cfg.nav_hud_guide_zoom_mode,
         );
+        cfg.nav_hud_binding_mode = parse_string_or(
+            map.get("nav_hud_binding_mode"),
+            &cfg.nav_hud_binding_mode,
+        );
         cfg.mmap_overlay_mode = parse_string_or(
             map.get("mmap_overlay_mode"),
             &cfg.mmap_overlay_mode,
@@ -732,6 +739,13 @@ impl AppConfig {
             gzm
         } else {
             "cycle".to_owned()
+        };
+
+        let hbm = self.nav_hud_binding_mode.trim().to_ascii_lowercase();
+        self.nav_hud_binding_mode = if VALID_HUD_BINDING_MODES.contains(&hbm.as_str()) {
+            hbm
+        } else {
+            "auto".to_owned()
         };
 
         let mmo = self.mmap_overlay_mode.trim().to_ascii_lowercase();

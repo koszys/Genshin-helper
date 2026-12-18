@@ -104,6 +104,7 @@
   "mmap.fallback_pick_map": "Chọn bản đồ: {map}",
   "toast.synced.title": "Đã đồng bộ vị trí",
   "toast.map_connected.title": "Đã kết nối bản đồ",
+  "toast.controller_connected.title": "Đã kết nối tay cầm",
   "toast.marked.title": "Đã ghim: {name}",
   "toast.already_marked.title": "Đã ghim từ trước",
   "toast.no_nearby.title": "Không có điểm gần (< {radius}m)",

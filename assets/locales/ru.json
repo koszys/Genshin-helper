@@ -104,6 +104,7 @@
   "mmap.fallback_pick_map": "Выберите карту: {map}",
   "toast.synced.title": "Позиция синхронизирована",
   "toast.map_connected.title": "Карта подключена",
+  "toast.controller_connected.title": "Геймпад подключён",
   "toast.marked.title": "Отмечено: {name}",
   "toast.already_marked.title": "Уже отмечено",
   "toast.no_nearby.title": "Рядом нет меток (< {radius}м)",
