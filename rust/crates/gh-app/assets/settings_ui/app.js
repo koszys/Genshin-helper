@@ -1,0 +1,303 @@
+// Main controller for the Desktop Settings & Updates Studio.
+(() => {
+  const { invoke, onPush, el, clear } = window.GH_COMPONENTS;
+  const i18n = window.GH_UI_I18N;
+  const views = window.GH_VIEWS;
+
+  const state = {
+    activeTab: "general",
+    snapshot: null,
+    draft: null,
+    dirty: false,
+    conflictsPreview: null,
+    repoFetchResult: null,
+    repoRemote: "upstream",
+    repoBusy: false,
+    buildLog: "",
+    toastText: "",
+    toastKind: ""
+  };
+
+  const dom = {
+    title: document.getElementById("hdr-title"),
+    subtitle: document.getElementById("hdr-subtitle"),
+    verBadge: document.getElementById("hdr-version"),
+    modeBadge: document.getElementById("hdr-mode"),
+    enginePill: document.getElementById("hdr-engine-pill"),
+    engineToggle: document.getElementById("btn-engine-toggle"),
+    sidebarNav: document.getElementById("sidebar-nav"),
+    sidebarMeta: document.getElementById("sidebar-meta"),
+    uipiAlert: document.getElementById("uipi-alert"),
+    mainScroll: document.getElementById("main-scroll"),
+    footerToast: document.getElementById("footer-toast"),
+    btnDiscard: document.getElementById("btn-discard"),
+    btnSave: document.getElementById("btn-save")
+  };
+
+  const NAV_TABS = [
+    { id: "general", key: "nav.general" },
+    { id: "hud", key: "nav.hud" },
+    { id: "hotkeys", key: "nav.hotkeys" },
+    { id: "audio", key: "nav.audio" },
+    { id: "gamepad", key: "nav.gamepad" },
+    { id: "updates", key: "nav.updates" },
+    { id: "advanced", key: "nav.advanced" }
+  ];
+
+  function deepClone(v) {
+    return JSON.parse(JSON.stringify(v));
+  }
+
+  function setToast(msg, kind = "") {
+    state.toastText = msg;
+    state.toastKind = kind;
+    dom.footerToast.className = `toast${kind ? ` toast--${kind}` : ""}`;
+    dom.footerToast.textContent = msg;
+  }
+
+  function patchDraft(patch) {
+    if (!state.draft) return;
+    for (const [k, v] of Object.entries(patch)) {
+      if (v && typeof v === "object" && !Array.isArray(v) && state.draft[k] && typeof state.draft[k] === "object") {
+        state.draft[k] = { ...state.draft[k], ...v };
+      } else {
+        state.draft[k] = v;
+      }
+    }
+    state.dirty = true;
+    renderHeaderAndFooter();
+    renderActiveView();
+  }
+
+  function renderHeaderAndFooter() {
+    if (!state.snapshot) return;
+    i18n.setLang(state.snapshot.resolved_language || "en");
+
+    dom.title.textContent = i18n.t("app.title");
+    dom.subtitle.textContent = i18n.t("app.subtitle");
+    const ver = String(state.snapshot.app_version || "").replace(/^v/i, "");
+    dom.verBadge.textContent = ver ? `v${ver}` : "-";
+    dom.modeBadge.textContent = state.snapshot.runtime_mode === "dev"
+      ? `DEV · ${state.snapshot.git_commit || "git"}`
+      : "INSTALLED";
+
+    const active = Boolean(state.snapshot.engine_active);
+    dom.enginePill.className = `badge-pill ${active ? "badge-pill--ok" : "badge-pill--warn"}`;
+    dom.enginePill.textContent = active ? i18n.t("status.active") : i18n.t("status.standby");
+    dom.engineToggle.textContent = active ? i18n.t("status.toggle_on") : i18n.t("status.toggle_off");
+
+    if (state.snapshot.uipi_mismatch) {
+      dom.uipiAlert.hidden = false;
+      clear(dom.uipiAlert);
+      dom.uipiAlert.appendChild(el("strong", { text: `${i18n.t("uipi.title")} ` }));
+      dom.uipiAlert.appendChild(document.createTextNode(i18n.t("uipi.desc")));
+    } else {
+      dom.uipiAlert.hidden = true;
+    }
+
+    dom.btnSave.textContent = i18n.t("btn.save");
+    dom.btnDiscard.textContent = i18n.t("btn.discard");
+    dom.btnSave.disabled = !state.dirty;
+    dom.btnDiscard.disabled = !state.dirty;
+
+    if (state.dirty) {
+      setToast(i18n.t("footer.dirty"), "warn");
+    } else if (!state.toastText) {
+      setToast(i18n.t("footer.clean"), "ok");
+    }
+  }
+
+  function renderSidebar() {
+    clear(dom.sidebarNav);
+    const upd = state.snapshot && state.snapshot.app_update;
+    const hasUpdateDot = Boolean(upd && (upd.has_update || upd.phase === "ready_to_install"));
+    for (const tab of NAV_TABS) {
+      const btn = el("button", {
+        type: "button",
+        class: `nav-item${state.activeTab === tab.id ? " is-active" : ""}`,
+        on: {
+          click: () => {
+            state.activeTab = tab.id;
+            renderSidebar();
+            renderActiveView();
+          }
+        }
+      }, [
+        el("span", { text: i18n.t(tab.key) }),
+        tab.id === "updates" && hasUpdateDot ? el("span", { class: "nav-item-dot" }) : null
+      ]);
+      dom.sidebarNav.appendChild(btn);
+    }
+
+    if (state.snapshot) {
+      clear(dom.sidebarMeta);
+      dom.sidebarMeta.appendChild(el("div", { text: "Config path:" }));
+      dom.sidebarMeta.appendChild(el("code", { text: state.snapshot.config_path || "" }));
+    }
+  }
+
+  function renderActiveView() {
+    if (!state.snapshot || !state.draft) return;
+    const renderer = views[state.activeTab];
+    if (!renderer) return;
+    clear(dom.mainScroll);
+    const nodes = renderer({
+      draft: state.draft,
+      snapshot: state.snapshot,
+      conflictsPreview: state.conflictsPreview || state.snapshot.hotkey_conflicts,
+      repoFetchResult: state.repoFetchResult,
+      repoRemote: state.repoRemote,
+      repoBusy: state.repoBusy,
+      buildLog: state.buildLog,
+      setRepoRemote: (r) => {
+        state.repoRemote = r;
+        renderActiveView();
+      },
+      patchDraft,
+      onCheckConflicts: async (overrides) => {
+        try {
+          const bindings = {};
+          for (const act of state.snapshot.hotkey_actions || []) {
+            bindings[act] = (overrides[`hotkey_${act}`] || state.draft[`hotkey_${act}`] || "").trim().toLowerCase();
+          }
+          const res = await invoke("check_hotkey_conflicts", {
+            bindings,
+            suppress_enabled: typeof overrides.suppress_enabled === "boolean"
+              ? overrides.suppress_enabled
+              : state.draft.hotkey_suppress_conflicts,
+            lang: state.snapshot.resolved_language
+          });
+          state.conflictsPreview = res;
+          renderActiveView();
+        } catch (_) {}
+      },
+      onResetSection: async (section) => {
+        try {
+          const res = await invoke("reset_section", { section });
+          applySnapshot(res.snapshot);
+          setToast(i18n.t("footer.clean"), "ok");
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onTestAudio: async (volume) => {
+        try {
+          await invoke("test_audio", { kind: "success", volume: Math.round(volume) });
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onAppUpdateAction: async (payload) => {
+        try {
+          const data = await invoke("app_update", payload);
+          if (payload.action === "set_mode" && state.draft) {
+            state.draft.app_update_mode = payload.mode;
+          }
+          await refreshSnapshot(false);
+          if (data && data.error) setToast(data.error, "err");
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onRepoAction: async (payload) => {
+        state.repoBusy = true;
+        renderActiveView();
+        try {
+          const data = await invoke("repo_sync", payload);
+          if (payload.action === "build_exe") {
+            state.buildLog = data.log || "Build finished.";
+            setToast("Build finished cleanly.", "ok");
+          } else {
+            state.repoFetchResult = data;
+            setToast(
+              payload.action === "pull"
+                ? `Pulled ${payload.remote}/main cleanly.`
+                : `Fetched ${payload.remote}/main (${data.behind || 0} behind).`,
+              "ok"
+            );
+          }
+        } catch (err) {
+          setToast(err.message, "err");
+        } finally {
+          state.repoBusy = false;
+          renderActiveView();
+        }
+      },
+      onOpenFolder: async (target) => {
+        try {
+          await invoke("open_folder", { target });
+        } catch (err) {
+          setToast(err.message, "err");
+        }
+      },
+      onApplyRawJson: async (rawText) => {
+        try {
+          const parsed = JSON.parse(rawText);
+          const res = await invoke("save_config", parsed);
+          applySnapshot(res.snapshot);
+          setToast(res.ports_changed ? i18n.t("footer.ports_restart") : i18n.t("footer.clean"), "ok");
+        } catch (err) {
+          setToast(`Invalid JSON: ${err.message}`, "err");
+        }
+      }
+    });
+    for (const node of nodes) {
+      if (node) dom.mainScroll.appendChild(node);
+    }
+  }
+
+  function applySnapshot(snap, preserveDraftIfDirty = false) {
+    state.snapshot = snap;
+    if (!preserveDraftIfDirty || !state.dirty) {
+      state.draft = deepClone(snap.config || {});
+      state.dirty = false;
+      state.conflictsPreview = snap.hotkey_conflicts || null;
+    }
+    renderHeaderAndFooter();
+    renderSidebar();
+    renderActiveView();
+  }
+
+  async function refreshSnapshot(preserveDraft = true) {
+    const snap = await invoke("get_snapshot");
+    applySnapshot(snap, preserveDraft);
+  }
+
+  dom.btnSave.addEventListener("click", async () => {
+    if (!state.draft) return;
+    try {
+      const res = await invoke("save_config", state.draft);
+      applySnapshot(res.snapshot, false);
+      setToast(res.ports_changed ? i18n.t("footer.ports_restart") : i18n.t("footer.clean"), "ok");
+    } catch (err) {
+      setToast(err.message, "err");
+    }
+  });
+
+  dom.btnDiscard.addEventListener("click", () => {
+    if (!state.snapshot) return;
+    state.draft = deepClone(state.snapshot.config || {});
+    state.dirty = false;
+    state.conflictsPreview = state.snapshot.hotkey_conflicts || null;
+    setToast(i18n.t("footer.clean"), "ok");
+    renderHeaderAndFooter();
+    renderActiveView();
+  });
+
+  dom.engineToggle.addEventListener("click", async () => {
+    try {
+      const res = await invoke("toggle_engine", {});
+      if (res && res.snapshot) applySnapshot(res.snapshot, true);
+    } catch (err) {
+      setToast(err.message, "err");
+    }
+  });
+
+  onPush((kind, data) => {
+    if (kind === "SNAPSHOT_REFRESH" && data) {
+      applySnapshot(data, true);
+    }
+  });
+
+  refreshSnapshot(false).catch((err) => setToast(err.message, "err"));
+})();
