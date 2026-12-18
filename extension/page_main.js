@@ -4559,9 +4559,12 @@
             const hasWorld = (data && data.has_world_coords && data.lat !== undefined && data.lng !== undefined);
             const targetLat = hasWorld ? data.lat : null;
             const targetLng = hasWorld ? data.lng : null;
-            const targetZoom = (data && data.source === 'manual' && ctx.map && typeof ctx.map.getZoom === 'function')
-                ? ctx.map.getZoom()
-                : computeTargetLeafletZoom(ctx.map, data);
+            const computedZoom = computeTargetLeafletZoom(ctx.map, data);
+            const curZoom = (ctx.map && typeof ctx.map.getZoom === 'function') ? Number(ctx.map.getZoom()) : NaN;
+            const keepCur = Boolean(data && data.source === 'manual') || Boolean(lastSyncedView);
+            const targetZoom = Number.isFinite(curZoom)
+                ? (keepCur ? curZoom : Math.max(curZoom, computedZoom))
+                : computedZoom;
 
             if (hasWorld) {
                 // Auto switch region/area on Map 2 (commits areaInfo for both Surface & Caves so sidebar & markers match)

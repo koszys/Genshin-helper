@@ -1365,6 +1365,7 @@
   let autoPanPinned = true;
   let lastPlayerState = null;
   let lastCanonicalPos = null;
+  let hasInitialViewSync = false;
   let lastFilterSig = '';
   let lastNearbyPushTs = 0;
   let lastNearbyPos = null;
@@ -5080,7 +5081,12 @@
       if (keepZoom) {
         ctx.map.panTo(ll, { animate: true, duration: 0.22 });
       } else {
-        const targetZoom = activeAdapter.ratioToZoom(ctx, Number(data.zoom_ratio_t));
+        const curZoom = typeof ctx.map.getZoom === 'function' ? Number(ctx.map.getZoom()) : NaN;
+        const ratioZoom = activeAdapter.ratioToZoom(ctx, Number(data.zoom_ratio_t));
+        const targetZoom = Number.isFinite(curZoom)
+          ? (hasInitialViewSync ? curZoom : Math.max(curZoom, ratioZoom))
+          : ratioZoom;
+        hasInitialViewSync = true;
         ctx.map.setView(ll, targetZoom, { animate: true, duration: 0.25 });
       }
     } else if (autoPanPinned) {
