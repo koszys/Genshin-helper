@@ -6,9 +6,12 @@
 //! `terrain_n2_v4.npz` changes.
 
 use crate::locator::TerrainRaster;
-use crate::ops::color::{bgr_to_gray, bgr_to_hsv, frame_view_to_bgr, frame_view_to_gray_array};
+use crate::ops::color::{
+    bgr_px_to_sv, bgr_to_gray, frame_view_as_bgr_or_bgra, frame_view_to_bgr,
+    frame_view_to_gray_array,
+};
 use crate::ops::flann::KdTreeIndexU8;
-use crate::ops::resize::{resize_u8, resize_u8_hwc};
+use crate::ops::resize::{resize_u8, resize_u8_hwc_area_to_bgr3};
 use crate::ops::sift::{SiftExtractor, quantize_rootsift_u8, to_rootsift};
 use crate::ops::{CvError, CvResult, Interpolation};
 use gh_core::assets::resolve_data_asset;
@@ -129,6 +132,22 @@ struct TileJob {
     keep_x1: usize,
 }
 
+fn submap_normalize_to_z_n2(map_id: i32) -> bool {
+    // Map 37 (Temple of Space) has small floating architectural islands in smooth nebula;
+    // downsampling 1536x1536 (z=-1) to 768x768 (z=-2) collapses it to ~809 keypoints and
+    // breaks real minimap global relocation (bin_score ~2.2 vs 32-52 at native z=-1).
+    map_id != 37
+}
+
+#[inline]
+fn effective_index_z(native_z: i32, orig_h: usize, orig_w: usize, normalize_to_z_n2: bool) -> i32 {
+    if normalize_to_z_n2 && native_z > -2 && orig_h >= 256 && orig_w >= 256 {
+        -2
+    } else {
+        native_z
+    }
+}
+
 /// Tiles a terrain raster into 384x384 RootSIFT patches and atomically writes the global index `.npz`.
 ///
 /// When `normalize_to_z_n2` is true and `meta[2]` (`native_z`) is higher resolution than `-2`
@@ -158,6 +177,7 @@ fn build_map_global_index(
     let s_src = 2.0f64.powi(native_z);
 
     let should_ds = normalize_to_z_n2 && native_z > -2 && orig_h >= 256 && orig_w >= 256;
+    let index_z = effective_index_z(native_z, orig_h, orig_w, normalize_to_z_n2);
     let ds_owned: Option<Array2<u8>> = if should_ds {
         let shift = (native_z + 2).clamp(0, 8) as u32;
         let ds_factor = 1usize << shift;
@@ -287,8 +307,9 @@ fn build_map_global_index(
         })
         .collect();
 
-    let mut all_des: Vec<[u8; 128]> = Vec::new();
-    let mut all_pts: Vec<[f32; 2]> = Vec::new();
+    let total_des: usize = per_tile.iter().flatten().map(|(d, _)| d.len()).sum();
+    let mut all_des: Vec<[u8; 128]> = Vec::with_capacity(total_des);
+    let mut all_pts: Vec<[f32; 2]> = Vec::with_capacity(total_des);
     for (d, p) in per_tile.into_iter().flatten() {
         all_des.extend(d);
         all_pts.extend(p);
@@ -315,6 +336,7 @@ fn build_map_global_index(
     archive.insert("pts_world", NpyArray::from_f32(vec![n, 2], flat_pts)?);
     archive.insert("scale_factor", NpyArray::scalar_f32(SCALE_FACTOR));
     archive.insert("index_version", NpyArray::scalar_i32(INDEX_VERSION));
+    archive.insert("index_z", NpyArray::scalar_i32(index_z));
     archive.insert(
         "terrain_fingerprint",
         NpyArray::from_i64(Vec::new(), vec![terrain_fp])?,
@@ -341,15 +363,24 @@ struct LoadedCachedIndex {
     des_u8: Vec<[u8; 128]>,
     pts_world: Vec<[f32; 2]>,
     scale_factor: f32,
+    index_z: i32,
 }
 
-fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<LoadedCachedIndex> {
+fn load_cached_index(
+    path: &Path,
+    expected_fingerprint: Option<i64>,
+    expected_index_z: Option<i32>,
+) -> Option<LoadedCachedIndex> {
     if !path.is_file() {
         return None;
     }
-    let archive = NpzArchive::read_file(path).ok()?;
-    let ver_arr = archive.get("index_version")?;
-    let ver = match &ver_arr.data {
+    let meta_keys: &[&str] = if expected_fingerprint.is_some() {
+        &["index_version", "scale_factor", "terrain_fingerprint"]
+    } else {
+        &["index_version", "scale_factor"]
+    };
+    let meta_arrs = NpzArchive::read_many_from_file(path, meta_keys).ok()?;
+    let ver = match &meta_arrs[0].data {
         NpyData::I32(v) if !v.is_empty() => v[0],
         NpyData::I64(v) if !v.is_empty() => v[0] as i32,
         _ => return None,
@@ -357,17 +388,32 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     if ver != INDEX_VERSION {
         return None;
     }
+    let scale_factor = match &meta_arrs[1].data {
+        NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => v[0],
+        _ => return None,
+    };
     if let Some(expected_fp) = expected_fingerprint {
-        let fp_arr = archive.get("terrain_fingerprint")?;
-        let NpyData::I64(v) = &fp_arr.data else {
+        let NpyData::I64(v) = &meta_arrs[2].data else {
             return None;
         };
         if v.is_empty() || v[0] != expected_fp {
             return None;
         }
     }
+    // Legacy v4 caches omit "index_z" and were all normalized to z=-2.
+    let index_z = match NpzArchive::read_single_from_file(path, "index_z") {
+        Ok(arr) => match &arr.data {
+            NpyData::I32(v) if !v.is_empty() => v[0],
+            NpyData::I64(v) if !v.is_empty() => v[0] as i32,
+            _ => return None,
+        },
+        Err(_) => -2,
+    };
+    if expected_index_z.is_some_and(|exp| index_z != exp) {
+        return None;
+    }
 
-    let des_arr = archive.get("des_u8")?;
+    let des_arr = NpzArchive::read_single_from_file(path, "des_u8").ok()?;
     if des_arr.shape.len() != 2 || des_arr.shape[1] != 128 || des_arr.shape[0] < 2 {
         return None;
     }
@@ -378,8 +424,13 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     if des_raw.len() != n * 128 {
         return None;
     }
+    let mut des_u8 = Vec::with_capacity(n);
+    for chunk in des_raw.as_chunks::<128>().0 {
+        des_u8.push(*chunk);
+    }
+    drop(des_arr);
 
-    let pts_arr = archive.get("pts_world")?;
+    let pts_arr = NpzArchive::read_single_from_file(path, "pts_world").ok()?;
     if pts_arr.shape != [n, 2] {
         return None;
     }
@@ -388,16 +439,6 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
     };
     if pts_raw.len() != n * 2 || !pts_raw.iter().all(|v| v.is_finite()) {
         return None;
-    }
-
-    let scale_factor = match &archive.get("scale_factor")?.data {
-        NpyData::F32(v) if !v.is_empty() && v[0].is_finite() && v[0] > 0.0 => v[0],
-        _ => return None,
-    };
-
-    let mut des_u8 = Vec::with_capacity(n);
-    for chunk in des_raw.as_chunks::<128>().0 {
-        des_u8.push(*chunk);
     }
     let mut pts_world = Vec::with_capacity(n);
     for chunk in pts_raw.as_chunks::<2>().0 {
@@ -408,6 +449,7 @@ fn load_cached_index(path: &Path, expected_fingerprint: Option<i64>) -> Option<L
         des_u8,
         pts_world,
         scale_factor,
+        index_z,
     })
 }
 
@@ -417,8 +459,12 @@ pub fn load_map_raster_from_npz(path: &Path, map_id: i32) -> Option<Arc<TerrainR
     }
     let gray_key = format!("map_{map_id}_gray");
     let meta_key = format!("map_{map_id}_meta");
-    let gray_arr = NpzArchive::read_single_from_file(path, &gray_key).ok()?;
-    let meta_arr = NpzArchive::read_single_from_file(path, &meta_key).ok()?;
+    let mut arrays = NpzArchive::read_many_from_file(path, &[&gray_key, &meta_key]).ok()?;
+    if arrays.len() != 2 {
+        return None;
+    }
+    let meta_arr = arrays.pop()?;
+    let gray_arr = arrays.pop()?;
     if gray_arr.shape.len() != 2 {
         return None;
     }
@@ -498,6 +544,7 @@ struct LoadedGlobalIndex {
     kd_tree: KdTreeIndexU8,
     pts_world: Vec<[f32; 2]>,
     num_descriptors: usize,
+    index_z: i32,
 }
 
 struct SubmapSlot {
@@ -692,12 +739,16 @@ impl TeyvatGlobalRelocator {
     }
 
     pub fn num_descriptors(&self) -> usize {
-        self.inner
-            .index
-            .read()
-            .expect("index rwlock")
-            .as_ref()
+        self.num_descriptors_for_map(2)
+    }
+
+    pub fn num_descriptors_for_map(&self, map_id: i32) -> usize {
+        self.loaded_index_for_map(map_id)
             .map_or(0, |idx| idx.num_descriptors)
+    }
+
+    pub fn index_z_for_map(&self, map_id: i32) -> Option<i32> {
+        self.loaded_index_for_map(map_id).map(|idx| idx.index_z)
     }
 
     pub fn cache_path(&self) -> &Path {
@@ -916,51 +967,55 @@ impl TeyvatGlobalRelocator {
         };
 
         let base_mask = self.get_annulus_mask(use_sz);
-        let mut mask = (*base_mask).clone();
+        let mut custom_mask: Option<Array2<u8>> = None;
 
         if let Some(bgr_view) = bgr {
             let (bh, bw, bc) = bgr_view.dim();
             if bc >= 3 {
-                let bgr3 = bgr_view.slice(s![.., .., 0..3]);
-                let sq_bgr = if bh == use_sz && bw == use_sz {
-                    bgr3.to_owned()
+                let sq_resized = if bh == use_sz && bw == use_sz {
+                    None
                 } else {
-                    resize_u8_hwc(bgr3, use_sz, use_sz, Interpolation::Area).ok()?
+                    Some(resize_u8_hwc_area_to_bgr3(bgr_view, use_sz, use_sz).ok()?)
                 };
-                if let Ok(hsv) = bgr_to_hsv(sq_bgr.view()) {
-                    let mut active_px = 0usize;
-                    let mut white_in_mask = 0usize;
-                    let mut white_flags = vec![false; use_sz * use_sz];
-                    for y in 0..use_sz {
-                        for x in 0..use_sz {
-                            if mask[[y, x]] > 0 {
-                                active_px += 1;
-                                if sq_g[[y, x]] >= 238 && hsv[[y, x, 1]] <= 38 {
-                                    white_in_mask += 1;
-                                    white_flags[y * use_sz + x] = true;
-                                }
-                            }
-                        }
-                    }
-                    if active_px > 0
-                        && (active_px - white_in_mask) as f64 >= 0.4 * (active_px as f64)
-                    {
-                        for y in 0..use_sz {
-                            for x in 0..use_sz {
-                                if white_flags[y * use_sz + x] {
-                                    mask[[y, x]] = 0;
+                let bgr_sq = sq_resized.as_ref().map_or(bgr_view, |a| a.view());
+                let mut active_px = 0usize;
+                let mut white_coords: Vec<(usize, usize)> = Vec::new();
+                for y in 0..use_sz {
+                    for x in 0..use_sz {
+                        if base_mask[[y, x]] > 0 {
+                            active_px += 1;
+                            if sq_g[[y, x]] >= 238 {
+                                let (sat, _) = bgr_px_to_sv(
+                                    bgr_sq[[y, x, 0]],
+                                    bgr_sq[[y, x, 1]],
+                                    bgr_sq[[y, x, 2]],
+                                );
+                                if sat <= 38 {
+                                    white_coords.push((y, x));
                                 }
                             }
                         }
                     }
                 }
+                let white_in_mask = white_coords.len();
+                if white_in_mask > 0
+                    && active_px > 0
+                    && (active_px - white_in_mask) as f64 >= 0.4 * (active_px as f64)
+                {
+                    let mut m = (*base_mask).clone();
+                    for (y, x) in white_coords {
+                        m[[y, x]] = 0;
+                    }
+                    custom_mask = Some(m);
+                }
             }
         }
 
+        let mask_view = custom_mask.as_ref().map_or(base_mask.view(), |m| m.view());
         let (kps, des) = self
             .inner
             .sift_q
-            .detect_and_compute(sq_g.view(), Some(mask.view()))
+            .detect_and_compute(sq_g.view(), Some(mask_view))
             .ok()?;
         if kps.len() < 4 || des.is_empty() {
             return None;
@@ -988,27 +1043,35 @@ impl TeyvatGlobalRelocator {
             return Vec::new();
         };
 
-        let mut all_rdes: Vec<[f32; 128]> = Vec::new();
-        for sz in [90usize, 60, 44] {
-            if let Some(mut rdes) = self.extract_query_rootsift(gray, bgr, sz) {
-                all_rdes.append(&mut rdes);
-            }
+        let query_sizes: &[usize] = if index.index_z >= -1 {
+            &[180, 120, 88]
+        } else {
+            &[90, 60, 44]
+        };
+        let scale_rdes: Vec<Option<Vec<[f32; 128]>>> = query_sizes
+            .par_iter()
+            .map(|&sz| self.extract_query_rootsift(gray, bgr, sz))
+            .collect();
+        let total_rdes: usize = scale_rdes.iter().flatten().map(Vec::len).sum();
+        let mut all_rdes: Vec<[f32; 128]> = Vec::with_capacity(total_rdes);
+        for mut rdes in scale_rdes.into_iter().flatten() {
+            all_rdes.append(&mut rdes);
         }
         if all_rdes.is_empty() {
             return Vec::new();
         }
 
-        let pairs = index.kd_tree.knn_match(&all_rdes, 2);
+        let pairs = index.kd_tree.knn_match_2(&all_rdes);
 
         let mut local_bins = VoteBins::new();
         let bins = vote_bins.unwrap_or(&mut local_bins);
 
-        for pair in pairs {
-            if pair.len() < 2 {
+        for pair_opt in pairs {
+            let Some([m0, m1]) = pair_opt else {
                 continue;
-            }
-            let d0 = pair[0].distance as f64;
-            let d1 = pair[1].distance as f64;
+            };
+            let d0 = m0.distance as f64;
+            let d1 = m1.distance as f64;
             if d1 <= 1e-6 {
                 continue;
             }
@@ -1017,7 +1080,7 @@ impl TeyvatGlobalRelocator {
                 continue;
             }
             let w_vote = 1.0 / (ratio + 0.15);
-            let p = index.pts_world[pair[0].train_idx];
+            let p = index.pts_world[m0.train_idx];
             let wx = p[0] as f64;
             let wy = p[1] as f64;
             let bx = (wx / BIN_WORLD).floor() as i32;
@@ -1167,6 +1230,17 @@ impl TeyvatGlobalRelocator {
         top_k: usize,
         min_bin_score: f64,
     ) -> Vec<RelocateCandidate> {
+        self.query_candidates_frame_for_map(2, minimap_frame, vote_bins, top_k, min_bin_score)
+    }
+
+    pub fn query_candidates_frame_for_map(
+        &self,
+        map_id: i32,
+        minimap_frame: FrameView<'_>,
+        vote_bins: Option<&mut VoteBins>,
+        top_k: usize,
+        min_bin_score: f64,
+    ) -> Vec<RelocateCandidate> {
         if (minimap_frame.width as usize).min(minimap_frame.height as usize) < 32 {
             return Vec::new();
         }
@@ -1175,9 +1249,29 @@ impl TeyvatGlobalRelocator {
                 let Ok(gray) = frame_view_to_gray_array(minimap_frame) else {
                     return Vec::new();
                 };
-                self.query_candidates_internal(2, gray.view(), None, vote_bins, top_k, min_bin_score)
+                self.query_candidates_internal(
+                    map_id,
+                    gray.view(),
+                    None,
+                    vote_bins,
+                    top_k,
+                    min_bin_score,
+                )
             }
             PixelFormat::Bgr8 | PixelFormat::Bgra8 | PixelFormat::Rgba8 => {
+                if let Some(view_arr) = frame_view_as_bgr_or_bgra(minimap_frame) {
+                    let Ok(gray) = bgr_to_gray(view_arr) else {
+                        return Vec::new();
+                    };
+                    return self.query_candidates_internal(
+                        map_id,
+                        gray.view(),
+                        Some(view_arr),
+                        vote_bins,
+                        top_k,
+                        min_bin_score,
+                    );
+                }
                 let Ok(bgr) = frame_view_to_bgr(minimap_frame) else {
                     return Vec::new();
                 };
@@ -1185,7 +1279,7 @@ impl TeyvatGlobalRelocator {
                     return Vec::new();
                 };
                 self.query_candidates_internal(
-                    2,
+                    map_id,
                     gray.view(),
                     Some(bgr.view()),
                     vote_bins,
@@ -1201,6 +1295,7 @@ fn build_loaded_global_index(
     des_u8: Vec<[u8; 128]>,
     pts_world: Vec<[f32; 2]>,
     scale_f: f32,
+    index_z: i32,
 ) -> Option<Arc<LoadedGlobalIndex>> {
     if des_u8.len() < 2 || pts_world.len() != des_u8.len() {
         return None;
@@ -1211,6 +1306,7 @@ fn build_loaded_global_index(
         kd_tree,
         pts_world,
         num_descriptors,
+        index_z,
     }))
 }
 
@@ -1224,27 +1320,38 @@ fn ensure_ready_inner(inner: &RelocatorInner) -> bool {
         .terrain_map2
         .as_ref()
         .map(|r| terrain_raster_fingerprint(r.gray.view(), &r.meta));
-    let (des_u8, pts_world, scale_f, from_cache) =
-        if let Some(loaded) = load_cached_index(&inner.cache_path, expected_fp) {
-            (loaded.des_u8, loaded.pts_world, loaded.scale_factor, true)
+    let (des_u8, pts_world, scale_f, index_z, from_cache) =
+        if let Some(loaded) = load_cached_index(&inner.cache_path, expected_fp, Some(-2)) {
+            (
+                loaded.des_u8,
+                loaded.pts_world,
+                loaded.scale_factor,
+                loaded.index_z,
+                true,
+            )
         } else {
-        let Some(raster) = inner
-            .terrain_map2
-            .as_ref()
-            .map(Arc::clone)
-            .or_else(|| inner.allow_default_npz_fallback.then(load_map2_from_npz).flatten())
-        else {
-            return false;
+            let Some(raster) = inner
+                .terrain_map2
+                .as_ref()
+                .map(Arc::clone)
+                .or_else(|| {
+                    inner
+                        .allow_default_npz_fallback
+                        .then(load_map2_from_npz)
+                        .flatten()
+                })
+            else {
+                return false;
+            };
+            let Ok((des_u8, pts_world)) =
+                build_teyvat_global_index(raster.gray.view(), &raster.meta, Some(&inner.cache_path))
+            else {
+                return false;
+            };
+            (des_u8, pts_world, SCALE_FACTOR, -2, false)
         };
-        let Ok((des_u8, pts_world)) =
-            build_teyvat_global_index(raster.gray.view(), &raster.meta, Some(&inner.cache_path))
-        else {
-            return false;
-        };
-        (des_u8, pts_world, SCALE_FACTOR, false)
-    };
 
-    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f) else {
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z) else {
         return false;
     };
     *inner.index.write().expect("index rwlock") = Some(loaded);
@@ -1267,23 +1374,33 @@ fn ensure_submap_ready(slot: &SubmapSlot) -> bool {
         return false;
     };
 
+    let (orig_h, orig_w) = raster.gray.dim();
+    let native_z = raster.meta[2].round_ties_even() as i32;
+    let normalize_to_z_n2 = submap_normalize_to_z_n2(slot.map_id);
+    let exp_z = effective_index_z(native_z, orig_h, orig_w, normalize_to_z_n2);
     let expected_fp = terrain_raster_fingerprint(raster.gray.view(), &raster.meta);
-    let (des_u8, pts_world, scale_f) =
-        if let Some(loaded) = load_cached_index(&slot.cache_path, Some(expected_fp)) {
-            (loaded.des_u8, loaded.pts_world, loaded.scale_factor)
-        } else {
-            let Ok((des_u8, pts_world)) = build_map_global_index(
-                raster.gray.view(),
-                &raster.meta,
-                Some(&slot.cache_path),
-                true,
-            ) else {
-                return false;
-            };
-            (des_u8, pts_world, SCALE_FACTOR)
+    let (des_u8, pts_world, scale_f, index_z) = if let Some(loaded) =
+        load_cached_index(&slot.cache_path, Some(expected_fp), Some(exp_z))
+    {
+        (
+            loaded.des_u8,
+            loaded.pts_world,
+            loaded.scale_factor,
+            loaded.index_z,
+        )
+    } else {
+        let Ok((des_u8, pts_world)) = build_map_global_index(
+            raster.gray.view(),
+            &raster.meta,
+            Some(&slot.cache_path),
+            normalize_to_z_n2,
+        ) else {
+            return false;
         };
+        (des_u8, pts_world, SCALE_FACTOR, exp_z)
+    };
 
-    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f) else {
+    let Some(loaded) = build_loaded_global_index(des_u8, pts_world, scale_f, index_z) else {
         return false;
     };
     *slot.index.write().expect("submap index rwlock") = Some(loaded);
@@ -2030,5 +2147,82 @@ mod tests {
             .map(|c| (c.world_x - wx).hypot(c.world_y - wy))
             .fold(f64::INFINITY, f64::min);
         assert!(best_dist <= 120.0, "best_dist={best_dist}");
+    }
+
+    #[test]
+    fn map37_native_z_n1_index_builds_reloads_invalidates_stale_zn2_and_queries() {
+        let tmp = TempDirGuard::new("gh_gr_m37_zn1");
+        let cache_path = tmp.0.join(GLOBAL_INDEX_FILENAME);
+        let raster_m2 = make_synthetic_terrain_512();
+        let raster_m37 = make_synthetic_submap_z_n1_512();
+        let fp_m37 = terrain_raster_fingerprint(raster_m37.gray.view(), &raster_m37.meta);
+
+        let mut terrain_map = BTreeMap::new();
+        terrain_map.insert(2, Arc::clone(&raster_m2));
+        terrain_map.insert(37, Arc::clone(&raster_m37));
+
+        let reloc = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path.clone()),
+            false,
+            false,
+        );
+        assert!(reloc.ensure_ready_for_map(37));
+        let m37_cache = reloc.submap_cache_path(37);
+        assert_eq!(m37_cache, tmp.0.join("submap_global_index_m37_v4.npz"));
+        let npz = NpzArchive::read_file(&m37_cache).unwrap();
+        let NpyData::I32(iz) = &npz.get("index_z").unwrap().data else {
+            panic!("expected I32 index_z");
+        };
+        assert_eq!(iz, &[-1], "Map 37 must stay at native z=-1");
+
+        // Query at [180, 120, 88] via local tile patch
+        let tc = LruTerrainTileCache::from_config(TileCacheConfig {
+            max_tiles: 16,
+            tile_size: 256,
+            npz_path: None,
+            use_default_npz: false,
+            disk_cache_dir: Some(tmp.0.join("tiles")),
+            terrain_data: terrain_map.clone(),
+            tile_provider: None,
+            async_fetch: false,
+        })
+        .unwrap();
+        let (wx, wy) = (13.0, 13.0);
+        let patch = tc
+            .extract_local_patch(37, wx, wy, 180.0, 218.0 / 360.0)
+            .0
+            .expect("Map 37 patch");
+        let cands = reloc.query_candidates_gray_for_map(37, patch.view(), None, 4, 1.0);
+        assert!(!cands.is_empty(), "expected Map 37 global candidates");
+        let best_dist = cands
+            .iter()
+            .map(|c| (c.world_x - wx).hypot(c.world_y - wy))
+            .fold(f64::INFINITY, f64::min);
+        assert!(best_dist <= 120.0, "Map 37 best_dist={best_dist}");
+        assert!(reloc.num_descriptors_for_map(37) > 0);
+
+        // Overwrite with stale legacy z=-2 cache (no index_z key, same fingerprint)
+        let mut stale = NpzArchive::new();
+        stale.insert("des_u8", NpyArray::from_u8(vec![2, 128], vec![1u8; 256]).unwrap());
+        stale.insert("pts_world", NpyArray::from_f32(vec![2, 2], vec![0.0f32; 4]).unwrap());
+        stale.insert("scale_factor", NpyArray::scalar_f32(SCALE_FACTOR));
+        stale.insert("index_version", NpyArray::scalar_i32(INDEX_VERSION));
+        stale.insert("terrain_fingerprint", NpyArray::from_i64(Vec::new(), vec![fp_m37]).unwrap());
+        stale.write_file_atomic(&m37_cache).unwrap();
+
+        let reloc_reload = TeyvatGlobalRelocator::from_terrain_data_with_fallback(
+            &terrain_map,
+            Some(cache_path),
+            false,
+            false,
+        );
+        assert!(reloc_reload.ensure_ready_for_map(37));
+        let rebuilt = NpzArchive::read_file(&m37_cache).unwrap();
+        let NpyData::I32(iz2) = &rebuilt.get("index_z").unwrap().data else {
+            panic!("expected rebuilt I32 index_z");
+        };
+        assert_eq!(iz2, &[-1], "stale z=-2 Map 37 cache must rebuild to z=-1");
+        assert!(reloc_reload.num_descriptors_for_map(37) > 2);
     }
 }

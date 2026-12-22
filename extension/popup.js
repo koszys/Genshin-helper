@@ -171,6 +171,19 @@ document.addEventListener('DOMContentLoaded', () => {
   const audioCuesRow = document.getElementById('audio-cues-row');
   const audioCueButtons = Array.from(document.querySelectorAll('.audio-cue-chip[data-audio-cue]'));
   const toggleRadarEnabled = document.getElementById('toggle-radar-enabled');
+  const btnRadarReset = document.getElementById('btn-radar-reset');
+  const btnNativeHostDownload = document.getElementById('btn-native-host-download');
+  const btnUipiHelp = document.getElementById('btn-uipi-help');
+  const btnUipiDismiss = document.getElementById('btn-uipi-dismiss');
+  const hotkeyConflictsTray = document.getElementById('hotkey-conflicts-tray');
+  const btnResetHotkeys = document.getElementById('btn-reset-hotkeys');
+  const audioSheetEl = document.querySelector('.t3-audio-sheet');
+  const popupInertTargets = [
+    document.querySelector('.popup-header'),
+    document.querySelector('.session-band'),
+    document.querySelector('.tab-bar'),
+    document.querySelector('.tab-viewport')
+  ].filter(Boolean);
   const toggleCompactUi = document.getElementById('toggle-compact-ui');
 
   const btnOpenMap = document.getElementById('btn-open-map');
@@ -262,7 +275,8 @@ document.addEventListener('DOMContentLoaded', () => {
     route_next: ['alt+f6', 'Alt + F6'],
     route_stop: ['alt+f7', 'Alt + F7'],
     nav_unlock: ['alt+f2', 'Alt + F2'],
-    nav_detour: ['alt+v', 'Alt + V']
+    nav_detour: ['alt+v', 'Alt + V'],
+    nav_floor: ['alt+b', 'Alt + B']
   };
   for (const [navKey, [navVal, navDisp]] of Object.entries(NAV_HOTKEY_DEFAULTS)) {
     const box = document.getElementById(`rec-box-${navKey}`);
@@ -312,6 +326,10 @@ document.addEventListener('DOMContentLoaded', () => {
   const diagDrawer = document.getElementById('diag-drawer');
   const btnDiagToggle = document.getElementById('btn-diag-toggle');
   const btnDiagClose = document.getElementById('btn-diag-close');
+  const diagMmImg = document.getElementById('diag-mm-img');
+  const diagMmEmpty = document.getElementById('diag-mm-empty');
+  const diagMmMeta = document.getElementById('diag-mm-meta');
+  const btnDiagMmRefresh = document.getElementById('btn-diag-mm-refresh');
   const diagCatChips = Array.from(document.querySelectorAll('.diag-cat-chip[data-diag-cat]'));
   const diagNoteInput = document.getElementById('diag-note-input');
   const toggleDiagBrowser = document.getElementById('toggle-diag-browser');
@@ -364,6 +382,8 @@ document.addEventListener('DOMContentLoaded', () => {
   let currentLastSync = null;
   let currentUpdateState = null;
   let updatePollTimer = null;
+  let updateOfflineProbeTick = 0;
+  let updateOfflineProbeInFlight = false;
   let updateActionBusy = false;
   let cachedTabCount = 0;
   let powerBusy = false;
@@ -387,6 +407,121 @@ document.addEventListener('DOMContentLoaded', () => {
   let lanBusy = false;
   let lanStatusFetchInFlight = false;
   let lastRenderedQrSvg = '';
+  let uipiDismissed = false;
+  let lastUipiMismatch = false;
+  const confirmResetTimers = new WeakMap();
+
+  function clearInlineConfirm(btn, normalText) {
+    if (!btn) return;
+    const prevTimer = confirmResetTimers.get(btn);
+    if (prevTimer) {
+      clearTimeout(prevTimer);
+      confirmResetTimers.delete(btn);
+    }
+    delete btn.dataset.confirmArmed;
+    btn.classList.remove('is-confirm-armed');
+    if (typeof normalText === 'string') {
+      setBtnLabel(btn, normalText);
+    }
+  }
+
+  function armInlineConfirm(btn, getNormalLabel, getConfirmLabel, onConfirm, timeoutMs = 3000) {
+    if (!btn) return;
+    btn.addEventListener('click', async () => {
+      if (btn.disabled) return;
+      if (btn.dataset.confirmArmed !== '1') {
+        btn.dataset.confirmArmed = '1';
+        btn.classList.add('is-confirm-armed');
+        setBtnLabel(btn, getConfirmLabel());
+        const tid = setTimeout(() => {
+          clearInlineConfirm(btn, getNormalLabel());
+        }, timeoutMs);
+        confirmResetTimers.set(btn, tid);
+        return;
+      }
+      clearInlineConfirm(btn, getNormalLabel());
+      await onConfirm();
+    });
+  }
+
+  function setBackgroundInert(inert) {
+    for (const el of popupInertTargets) {
+      if (!el) continue;
+      el.inert = Boolean(inert);
+    }
+  }
+
+  function syncSaveHotkeysBtnState() {
+    if (!btnSaveHotkeys) return;
+    const needSave = Boolean(hotkeysDirty);
+    btnSaveHotkeys.classList.toggle('pill-btn--primary', needSave);
+    btnSaveHotkeys.classList.toggle('pill-btn--secondary', !needSave);
+    setBtnLabel(
+      btnSaveHotkeys,
+      needSave || !currentConnected ? t('popup.hotkeys.save_btn') : t('popup.hotkeys.autosaved_btn')
+    );
+  }
+
+  function syncRadarResetVisibility() {
+    if (!btnRadarReset) return;
+    const show = Boolean(currentConnected && toggleRadarEnabled && toggleRadarEnabled.checked);
+    btnRadarReset.hidden = !show;
+    btnRadarReset.disabled = !show;
+  }
+
+  const popupShellEl = document.querySelector('.popup-shell');
+
+  function syncDesktopAvailabilityUI() {
+    const off = !currentConnected;
+    if (popupShellEl) popupShellEl.classList.toggle('is-desktop-offline', off);
+    const desktopInputs = [
+      toggleAutoSync,
+      toggleMinimapTracking,
+      toggleNavHud,
+      toggleRadarEnabled,
+      toggleAudioEnabled,
+      rangeAudioVolume,
+      btnAudioTest,
+      btnSwitchGame,
+      selectMmapOverlayMode,
+      btnLaunchBorderless,
+      gpEnabledToggle,
+      gpSafeAreaToggle,
+      gpGlyphSelect,
+      btnGpSafePreset,
+      btnGpClearAll,
+      ...audioCueButtons
+    ];
+    for (const el of desktopInputs) {
+      if (el) el.disabled = off;
+    }
+    if (btnToggleLan && !lanBusy) {
+      btnToggleLan.disabled = off;
+    }
+    const rowToggles = [
+      toggleAutoSync && toggleAutoSync.closest('.t3-pair-cell'),
+      toggleMinimapTracking && toggleMinimapTracking.closest('.t3-pair-cell'),
+      toggleNavHud && toggleNavHud.closest('.t3-full-row'),
+      toggleRadarEnabled && toggleRadarEnabled.closest('.t3-pair-cell'),
+      audioSheetEl,
+      btnLaunchBorderless && btnLaunchBorderless.closest('.tools-row'),
+      btnToggleLan && btnToggleLan.closest('.tools-row')
+    ];
+    for (const container of rowToggles) {
+      if (container) container.classList.toggle('is-desktop-disabled', off);
+    }
+    if (off && hudSubGroup) {
+      hudSubGroup.classList.add('is-disabled');
+      if (selectHudPosition) selectHudPosition.disabled = true;
+      if (selectHudGuideZoom) selectHudGuideZoom.disabled = true;
+      if (btnHudEdit) btnHudEdit.disabled = true;
+      if (toggleHudCapture) toggleHudCapture.disabled = true;
+    } else {
+      syncHudSubGroupState();
+    }
+    syncRadarResetVisibility();
+    syncSaveHotkeysBtnState();
+  }
 
   function setBtnLabel(btn, text) {
     if (!btn) return;
@@ -407,7 +542,8 @@ document.addEventListener('DOMContentLoaded', () => {
       appsample: 'AppSample'
     };
     const name = providerNames[provId] || 'HoYoLAB';
-    setBtnLabel(btnOpenMap, t('popup.action.open_map_provider', { provider: name }));
+    setBtnLabel(btnOpenMap, t('popup.action.open_map'));
+    btnOpenMap.title = t('popup.action.open_map_provider', { provider: name });
   }
 
   function syncHudSubGroupState() {
@@ -428,7 +564,9 @@ document.addEventListener('DOMContentLoaded', () => {
     btnLangToggle.setAttribute('data-lang', active);
     const opts = btnLangToggle.querySelectorAll('.lang-opt');
     for (const opt of opts) {
-      opt.classList.toggle('is-active', opt.getAttribute('data-lang-opt') === active);
+      const isActive = opt.getAttribute('data-lang-opt') === active;
+      opt.classList.toggle('is-active', isActive);
+      opt.setAttribute('aria-checked', isActive ? 'true' : 'false');
     }
   }
 
@@ -445,9 +583,10 @@ document.addEventListener('DOMContentLoaded', () => {
         : t('popup.donate.momo_hide');
     }
     document.title = t('popup.title');
-    for (const rec of Object.values(recorders)) {
+    for (const [act, rec] of Object.entries(recorders)) {
       if (rec.box.classList.contains('is-recording')) {
-        rec.display.textContent = t('popup.hotkeys.press_key');
+        const isCompact = act !== 'switch' && act !== 'debug';
+        rec.display.textContent = isCompact ? t('popup.hotkeys.press_key_short') : t('popup.hotkeys.press_key');
         rec.badge.textContent = t('popup.hotkeys.badge_listening');
       } else if (rec.box.classList.contains('is-dirty')) {
         rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
@@ -455,6 +594,7 @@ document.addEventListener('DOMContentLoaded', () => {
         rec.badge.textContent = t('popup.hotkeys.badge_change');
       }
     }
+    syncSaveHotkeysBtnState();
     if (!diagHasCustomStatus) {
       diagStatus.textContent = t('popup.diag.ready');
     }
@@ -762,7 +902,7 @@ document.addEventListener('DOMContentLoaded', () => {
       mapTabStatus.textContent = baseTabText;
     }
 
-    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.11.0';
+    const verRaw = (currentLastStatus && currentLastStatus.version) ? String(currentLastStatus.version) : '5.13.0';
     const curVerText = verRaw.startsWith('v') ? verRaw : `v${verRaw}`;
     const updSummary = (currentUpdateState && typeof currentUpdateState === 'object')
       ? currentUpdateState
@@ -888,8 +1028,12 @@ document.addEventListener('DOMContentLoaded', () => {
       currentLastStatus &&
       (currentLastStatus.uipi_mismatch === true || currentLastStatus.uipi_blocked === true)
     );
+    if (!uipiMismatch || !currentConnected) {
+      uipiDismissed = false;
+    }
+    lastUipiMismatch = uipiMismatch;
     if (uipiWarningBanner) {
-      uipiWarningBanner.hidden = !uipiMismatch;
+      uipiWarningBanner.hidden = !uipiMismatch || uipiDismissed;
     }
 
     if (currentLastStatus && typeof currentLastStatus === 'object') {
@@ -980,6 +1124,7 @@ document.addEventListener('DOMContentLoaded', () => {
 
     renderLanCompanionUI();
     renderRouteCardStatus(cachedRouteStatus);
+    syncDesktopAvailabilityUI();
 
     if (lastSync !== undefined) {
       renderTelemetry(lastSync);
@@ -1200,32 +1345,65 @@ document.addEventListener('DOMContentLoaded', () => {
 
   function renderConflictAnalysis(data) {
     const actions = (data && data.actions && typeof data.actions === 'object') ? data.actions : {};
+    if (hotkeyConflictsTray) {
+      hotkeyConflictsTray.textContent = '';
+    }
+    let trayCount = 0;
+
     for (const act of HOTKEY_ACTIONS) {
       const groupEl = document.querySelector(`.recorder-group[data-group="${act}"]`);
-      if (!groupEl) continue;
-      const oldPanel = groupEl.querySelector('.hotkey-conflict-panel');
-      const analysis = actions[act];
-      const conflicts = (analysis && Array.isArray(analysis.conflicts)) ? analysis.conflicts : [];
-      if (conflicts.length === 0) {
-        groupEl.classList.remove('has-conflict');
+      const rec = recorders[act];
+      const infoDot = document.querySelector(`.hk-info-dot[data-hk-info="${act}"]`);
+      if (groupEl) {
+        const oldPanel = groupEl.querySelector('.hotkey-conflict-panel');
         if (oldPanel) oldPanel.remove();
-        continue;
+        groupEl.classList.remove('has-conflict');
+      }
+      if (rec && rec.box) {
+        rec.box.classList.remove('is-conflict-warn', 'is-conflict-err');
+      }
+      if (infoDot) {
+        infoDot.hidden = true;
+        infoDot.removeAttribute('title');
+        infoDot.setAttribute('aria-label', '');
       }
 
-      groupEl.classList.add('has-conflict');
-      const panel = oldPanel || document.createElement('div');
-      panel.className = 'hotkey-conflict-panel';
-      panel.textContent = '';
+      const analysis = actions[act];
+      const conflicts = (analysis && Array.isArray(analysis.conflicts)) ? analysis.conflicts : [];
+      if (conflicts.length === 0) continue;
 
+      const infoConflicts = conflicts.filter((c) => c && c.severity === 'info');
+      const actionable = conflicts.filter((c) => c && c.severity !== 'info');
+
+      if (infoConflicts.length > 0 && infoDot) {
+        const infoText = `${t('popup.hotkeys.info_badge_prefix')}: ${infoConflicts.map((c) => c.message || '').filter(Boolean).join(' ')}`;
+        infoDot.hidden = false;
+        infoDot.title = infoText;
+        infoDot.setAttribute('aria-label', infoText);
+      }
+
+      if (actionable.length === 0) continue;
+
+      const hasErr = actionable.some((c) => c.severity === 'error');
+      if (rec && rec.box) {
+        rec.box.classList.toggle('is-conflict-err', hasErr);
+        rec.box.classList.toggle('is-conflict-warn', !hasErr);
+      }
+
+      if (!hotkeyConflictsTray) continue;
+      const panel = document.createElement('div');
+      panel.className = 'hotkey-conflict-panel';
+      const actionLabel = getGamepadActionLabel(act);
       const suggestions = Array.isArray(analysis.suggestions) ? analysis.suggestions : [];
-      for (const c of conflicts) {
+
+      for (const c of actionable) {
         const item = document.createElement('div');
-        const sevClass = c.severity === 'warn' ? 'is-warn' : (c.severity === 'info' ? 'is-info' : 'is-error');
+        const sevClass = c.severity === 'warn' ? 'is-warn' : 'is-error';
         item.className = `conflict-item ${sevClass}`;
 
         const msgEl = document.createElement('div');
         msgEl.className = 'conflict-msg';
-        msgEl.textContent = c.message || '';
+        msgEl.textContent = `[${actionLabel}] ${c.message || ''}`;
         item.appendChild(msgEl);
 
         if (c.can_remap === true) {
@@ -1277,7 +1455,6 @@ document.addEventListener('DOMContentLoaded', () => {
             }
             claimBtn.disabled = true;
             claimBtn.textContent = t('popup.hotkeys.ext_remapping');
-            const rec = recorders[act];
             const res = await apiRequest('/remap_external_hotkey', 'POST', {
               app_id: c.app_id,
               shortcut_id: c.shortcut_id,
@@ -1299,6 +1476,7 @@ document.addEventListener('DOMContentLoaded', () => {
                 rec.box.classList.remove('is-dirty');
                 rec.badge.textContent = t('popup.hotkeys.badge_change');
                 hotkeysDirty = Object.values(recorders).some((r) => r.box.classList.contains('is-dirty'));
+                syncSaveHotkeysBtnState();
               }
               showFeedback(
                 t('popup.hotkeys.ext_remap_ok', {
@@ -1324,7 +1502,7 @@ document.addEventListener('DOMContentLoaded', () => {
         panel.appendChild(item);
       }
 
-      if (suggestions.length > 0 && recorders[act]) {
+      if (suggestions.length > 0 && rec) {
         const sugRow = document.createElement('div');
         sugRow.className = 'conflict-suggest-row';
         const sugLbl = document.createElement('span');
@@ -1342,23 +1520,19 @@ document.addEventListener('DOMContentLoaded', () => {
             if (activeRecordTarget || activeExtRecord) {
               stopRecording(null, null, false);
             }
-            const rec = recorders[act];
-            rec.val = sug.hotkey;
-            rec.displayText = sug.display_name || sug.hotkey;
-            rec.display.textContent = rec.displayText;
-            rec.box.classList.add('is-dirty');
-            rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
-            hotkeysDirty = true;
-            checkHotkeyConflicts();
+            applyHotkeySlotChange(act, sug.hotkey, sug.display_name || sug.hotkey);
           });
           sugRow.appendChild(pill);
         }
         panel.appendChild(sugRow);
       }
 
-      if (!oldPanel) {
-        groupEl.appendChild(panel);
-      }
+      hotkeyConflictsTray.appendChild(panel);
+      trayCount += 1;
+    }
+
+    if (hotkeyConflictsTray) {
+      hotkeyConflictsTray.hidden = trayCount === 0;
     }
     renderBackupsBar(data && data.active_backups);
   }
@@ -1375,6 +1549,67 @@ document.addEventListener('DOMContentLoaded', () => {
       renderConflictAnalysis(res.data);
     } else {
       renderConflictAnalysis(buildLocalDuplicateResults(bindings));
+    }
+  }
+
+  async function applyHotkeySlotChange(target, newVal, newDisplay) {
+    const rec = recorders[target];
+    if (!rec || !newVal) return;
+    const norm = String(newVal).trim().toLowerCase();
+    rec.val = norm;
+    rec.displayText = newDisplay || norm;
+    rec.display.textContent = rec.displayText;
+
+    const dupPeer = HOTKEY_ACTIONS.find(
+      (a) => a !== target && recorders[a] && String(recorders[a].val || '').trim().toLowerCase() === norm
+    );
+    if (dupPeer) {
+      rec.box.classList.add('is-dirty', 'is-conflict-err');
+      rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+      hotkeysDirty = true;
+      syncSaveHotkeysBtnState();
+      showFeedback(t('popup.hotkeys.duplicate_error', { key: (newDisplay || norm).toUpperCase() }), 'error', 3200);
+      checkHotkeyConflicts();
+      return;
+    }
+
+    if (!currentConnected) {
+      rec.box.classList.add('is-dirty');
+      rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+      hotkeysDirty = true;
+      syncSaveHotkeysBtnState();
+      checkHotkeyConflicts();
+      return;
+    }
+
+    rec.box.classList.remove('is-conflict-err');
+    const res = await apiRequest('/set_hotkeys', 'POST', { action: target, hotkey: norm });
+    const slotRes = res && res.ok && res.data && res.data.results ? res.data.results[target] : null;
+    if (slotRes && slotRes.ok) {
+      rec.val = slotRes.hotkey || norm;
+      rec.displayText = slotRes.display_name || newDisplay || norm;
+      rec.display.textContent = rec.displayText;
+      rec.box.classList.remove('is-dirty');
+      rec.badge.textContent = t('popup.hotkeys.badge_change');
+      hotkeysDirty = Object.values(recorders).some((r) => r.box.classList.contains('is-dirty'));
+      syncSaveHotkeysBtnState();
+      showFeedback(
+        t('popup.hotkeys.saved_slot', { action: getGamepadActionLabel(target), display: rec.displayText }),
+        'success',
+        2200
+      );
+      checkHotkeyConflicts();
+    } else {
+      rec.box.classList.add('is-dirty');
+      rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+      hotkeysDirty = true;
+      syncSaveHotkeysBtnState();
+      showFeedback(
+        t('popup.hotkeys.register_failed', { actions: getGamepadActionLabel(target) }),
+        'error',
+        3200
+      );
+      checkHotkeyConflicts();
     }
   }
 
@@ -1405,17 +1640,15 @@ document.addEventListener('DOMContentLoaded', () => {
 
     rec.box.classList.remove('is-recording');
     if (newVal && newDisplay) {
-      rec.val = newVal;
-      rec.displayText = newDisplay;
-      rec.display.textContent = newDisplay;
       if (markDirty) {
-        rec.box.classList.add('is-dirty');
-        rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
-        hotkeysDirty = true;
-        checkHotkeyConflicts();
+        applyHotkeySlotChange(target, newVal, newDisplay);
       } else {
+        rec.val = newVal;
+        rec.displayText = newDisplay;
+        rec.display.textContent = newDisplay;
         rec.box.classList.remove('is-dirty');
         rec.badge.textContent = t('popup.hotkeys.badge_change');
+        syncSaveHotkeysBtnState();
       }
     } else {
       rec.display.textContent = rec.displayText;
@@ -1433,7 +1666,8 @@ document.addEventListener('DOMContentLoaded', () => {
     if (!rec) return;
     activeRecordTarget = target;
     rec.box.classList.add('is-recording');
-    rec.display.textContent = t('popup.hotkeys.press_key');
+    const isCompact = target !== 'switch' && target !== 'debug';
+    rec.display.textContent = isCompact ? t('popup.hotkeys.press_key_short') : t('popup.hotkeys.press_key');
     rec.badge.textContent = t('popup.hotkeys.badge_listening');
     rec.box.focus();
     addRecordingListeners();
@@ -1649,13 +1883,7 @@ document.addEventListener('DOMContentLoaded', () => {
       if (activeRecordTarget || activeExtRecord) {
         stopRecording(null, null, false);
       }
-      rec.val = key;
-      rec.displayText = label;
-      rec.display.textContent = label;
-      rec.box.classList.add('is-dirty');
-      rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
-      hotkeysDirty = true;
-      checkHotkeyConflicts();
+      applyHotkeySlotChange(target, key, label);
     });
   }
 
@@ -1738,6 +1966,36 @@ document.addEventListener('DOMContentLoaded', () => {
     gpOnboardingTip.hidden = Boolean(hasAnyBound || conflictShown);
   }
 
+  function formatRawGamepadCombo(raw) {
+    const tokenMap = {
+      dpad_up: '↑',
+      dpad_down: '↓',
+      dpad_left: '←',
+      dpad_right: '→',
+      l3: 'L3',
+      r3: 'R3',
+      lb: 'LB',
+      rb: 'RB',
+      lt: 'LT',
+      rt: 'RT',
+      start: 'Start',
+      select: 'Select',
+      back: 'Back',
+      south: 'A',
+      east: 'B',
+      west: 'X',
+      north: 'Y'
+    };
+    return String(raw || '')
+      .split('+')
+      .map((part) => {
+        const key = part.trim().toLowerCase();
+        return tokenMap[key] || part.trim().toUpperCase();
+      })
+      .filter(Boolean)
+      .join(' + ');
+  }
+
   function renderGamepadFromStatus(gp) {
     if (!gp || typeof gp !== 'object') {
       syncGamepadOnboardingVisibility(false);
@@ -1776,7 +2034,7 @@ document.addEventListener('DOMContentLoaded', () => {
     let boundCount = 0;
     for (const [act, slot] of Object.entries(gpBoxes)) {
       const rawCombo = String(rawMap[act] || '').trim();
-      const disp = String(dispMap[act] || rawCombo || '').trim();
+      const disp = String(dispMap[act] || (rawCombo ? formatRawGamepadCombo(rawCombo) : '')).trim();
       if (disp) boundCount += 1;
       if (activeGpRecord === act) continue;
       if (slot.display) renderGamepadComboDisplay(slot.display, disp || '—');
@@ -2029,6 +2287,24 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnHkModeGp) {
     btnHkModeGp.addEventListener('click', () => setSettingsInputMode('gp'));
   }
+  const hkModeBtns = [btnHkModeKb, btnHkModeGp].filter(Boolean);
+  for (const modeBtn of hkModeBtns) {
+    modeBtn.addEventListener('keydown', (e) => {
+      if (!['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(e.key)) return;
+      e.preventDefault();
+      const idx = hkModeBtns.indexOf(modeBtn);
+      let nextIdx = idx;
+      if (e.key === 'ArrowRight') nextIdx = (idx + 1) % hkModeBtns.length;
+      else if (e.key === 'ArrowLeft') nextIdx = (idx - 1 + hkModeBtns.length) % hkModeBtns.length;
+      else if (e.key === 'Home') nextIdx = 0;
+      else if (e.key === 'End') nextIdx = hkModeBtns.length - 1;
+      const targetBtn = hkModeBtns[nextIdx];
+      if (targetBtn) {
+        setSettingsInputMode(targetBtn.getAttribute('data-hk-mode') || 'kb');
+        targetBtn.focus();
+      }
+    });
+  }
   if (gpEnabledToggle) {
     gpEnabledToggle.addEventListener('change', () => {
       applyGamepadPatch({ enabled: Boolean(gpEnabledToggle.checked) });
@@ -2049,11 +2325,12 @@ document.addEventListener('DOMContentLoaded', () => {
       applyGamepadPatch({ enabled: true, preset: 'safe' }, t('popup.gamepad.preset_applied'));
     });
   }
-  if (btnGpClearAll) {
-    btnGpClearAll.addEventListener('click', () => {
-      applyGamepadPatch({ clear: true }, t('popup.gamepad.cleared_all'));
-    });
-  }
+  armInlineConfirm(
+    btnGpClearAll,
+    () => t('popup.gamepad.clear_all_btn'),
+    () => t('popup.gamepad.clear_all_confirm'),
+    () => applyGamepadPatch({ clear: true }, t('popup.gamepad.cleared_all'))
+  );
   for (const [act, slot] of Object.entries(gpBoxes)) {
     slot.box.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -2154,6 +2431,42 @@ document.addEventListener('DOMContentLoaded', () => {
         toggleRadarEnabled.checked = !want;
         showFeedback(t('popup.modes.offline_error'), 'error');
       }
+      syncRadarResetVisibility();
+    });
+  }
+
+  if (btnRadarReset) {
+    btnRadarReset.addEventListener('click', async () => {
+      if (!currentConnected) return;
+      btnRadarReset.disabled = true;
+      showFeedback('');
+      const res = await apiRequest('/set_radar', 'POST', { radar_rect: null });
+      btnRadarReset.disabled = !currentConnected;
+      if (res && res.ok) {
+        showFeedback(t('popup.radar.reset_ok'), 'success', 2400);
+      } else {
+        showFeedback(t('popup.modes.offline_error'), 'error');
+      }
+    });
+  }
+
+  if (btnNativeHostDownload) {
+    btnNativeHostDownload.addEventListener('click', () => {
+      openExternalTab('https://github.com/tuanminh26596/Genshin-helper/releases/latest');
+    });
+  }
+
+  if (btnUipiHelp) {
+    btnUipiHelp.addEventListener('click', () => {
+      const lang = getActiveLang();
+      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}#sec-hotkeys`);
+    });
+  }
+
+  if (btnUipiDismiss && uipiWarningBanner) {
+    btnUipiDismiss.addEventListener('click', () => {
+      uipiDismissed = true;
+      uipiWarningBanner.hidden = true;
     });
   }
 
@@ -2277,8 +2590,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  if (btnHardQuit) {
-    btnHardQuit.addEventListener('click', async () => {
+  armInlineConfirm(
+    btnHardQuit,
+    () => t('popup.power.quit.label'),
+    () => t('popup.power.quit_confirm'),
+    async () => {
       if (powerBusy || !currentConnected) return;
       setPowerBusyUI(btnHardQuit, t('popup.quit.stopping'));
       nativeHostBanner.hidden = true;
@@ -2293,8 +2609,8 @@ document.addEventListener('DOMContentLoaded', () => {
       } else {
         showFeedback(t('popup.quit.already_off'), 'warn', 2500);
       }
-    });
-  }
+    }
+  );
 
   toggleAutoSync.addEventListener('change', async () => {
     const want = Boolean(toggleAutoSync.checked);
@@ -2540,8 +2856,25 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
+  let lastSavedRoutesSig = '';
+
   function renderSavedRoutesSelect() {
     if (!selectSavedRoute) return;
+    if (document.activeElement === selectSavedRoute) return;
+    const langNow = window.GHI18n ? String(window.GHI18n.getLang() || '') : '';
+    const sig = JSON.stringify([
+      Boolean(currentConnected),
+      langNow,
+      cachedSavedRoutes.map((r) => r ? [
+        String(r.filename || ''),
+        String(r.title || ''),
+        Number(r.done_count || 0),
+        Number(r.collectible_count || 0),
+        Boolean(r.is_active)
+      ] : null)
+    ]);
+    if (sig === lastSavedRoutesSig) return;
+    lastSavedRoutesSig = sig;
     const prevVal = selectSavedRoute.value;
     const placeholder = document.createElement('option');
     placeholder.value = '';
@@ -2677,8 +3010,11 @@ document.addEventListener('DOMContentLoaded', () => {
     });
   }
 
-  if (btnRouteReset) {
-    btnRouteReset.addEventListener('click', async () => {
+  armInlineConfirm(
+    btnRouteReset,
+    () => '↺',
+    () => t('popup.route.reset_confirm'),
+    async () => {
       btnRouteReset.disabled = true;
       showFeedback('');
       const res = await apiRequest('/route', 'POST', { action: 'reset' });
@@ -2689,8 +3025,8 @@ document.addEventListener('DOMContentLoaded', () => {
         renderRouteCardStatus(cachedRouteStatus);
         showFeedback((res && res.error) || t('popup.modes.offline_error'), 'error');
       }
-    });
-  }
+    }
+  );
 
   if (btnRouteExport) {
     btnRouteExport.addEventListener('click', async () => {
@@ -3273,9 +3609,66 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     hotkeysDirty = false;
+    syncSaveHotkeysBtnState();
     showFeedback(t('popup.hotkeys.saved'), 'success', 2600);
     checkHotkeyConflicts();
   });
+
+  armInlineConfirm(
+    btnResetHotkeys,
+    () => t('popup.hotkeys.reset_defaults_btn'),
+    () => t('popup.hotkeys.reset_defaults_confirm'),
+    async () => {
+      if (activeRecordTarget || activeExtRecord) {
+        stopRecording(null, null, false);
+      }
+      const defaults = {
+        switch: ['alt+q', 'Alt + Q'],
+        debug: ['alt+f12', 'Alt + F12'],
+        ...NAV_HOTKEY_DEFAULTS
+      };
+      const payload = {};
+      for (const [act, [k]] of Object.entries(defaults)) {
+        payload[`hotkey_${act}`] = k;
+      }
+      if (!currentConnected) {
+        for (const [act, [k, disp]] of Object.entries(defaults)) {
+          const rec = recorders[act];
+          if (!rec) continue;
+          rec.val = k;
+          rec.displayText = disp;
+          rec.display.textContent = disp;
+          rec.box.classList.add('is-dirty');
+          rec.badge.textContent = t('popup.hotkeys.badge_unsaved');
+        }
+        hotkeysDirty = true;
+        syncSaveHotkeysBtnState();
+        checkHotkeyConflicts();
+        return;
+      }
+      btnResetHotkeys.disabled = true;
+      const res = await apiRequest('/set_hotkeys', 'POST', payload);
+      btnResetHotkeys.disabled = false;
+      if (!res || !res.ok || !res.data || !res.data.results) {
+        showFeedback(t('popup.hotkeys.offline_error'), 'error');
+        return;
+      }
+      for (const [act, [k, disp]] of Object.entries(defaults)) {
+        const rec = recorders[act];
+        if (!rec) continue;
+        const r = res.data.results[act];
+        rec.val = (r && r.hotkey) || k;
+        rec.displayText = (r && r.display_name) || disp;
+        rec.display.textContent = rec.displayText;
+        rec.box.classList.remove('is-dirty', 'is-conflict-err', 'is-conflict-warn');
+        rec.badge.textContent = t('popup.hotkeys.badge_change');
+      }
+      hotkeysDirty = false;
+      syncSaveHotkeysBtnState();
+      showFeedback(t('popup.hotkeys.reset_defaults_ok'), 'success', 2600);
+      checkHotkeyConflicts();
+    }
+  );
 
   function formatBytesHuman(bytes) {
     const b = Number(bytes) || 0;
@@ -3302,10 +3695,10 @@ document.addEventListener('DOMContentLoaded', () => {
   function formatDiscordReportTemplate(bundle) {
     const zipName = (bundle && (bundle.zip_name || (bundle.folder_name ? `${bundle.folder_name}.zip` : ''))) || 'diag_bundle.zip';
     const summary = (bundle && bundle.summary && typeof bundle.summary === 'object') ? bundle.summary : {};
-    const appVer = summary.app_version || '5.11.0';
-    let extVer = '5.11.0';
+    const appVer = summary.app_version || '5.13.0';
+    let extVer = '5.13.0';
     try {
-      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.11.0';
+      extVer = (chrome.runtime && chrome.runtime.getManifest && chrome.runtime.getManifest().version) || '5.13.0';
     } catch (e) {}
     const catLabel = getSelectedDiagCategoryLabel() || t('popup.diag.cat_other');
     const noteText = (bundle && bundle.user_note) || (diagNoteInput ? diagNoteInput.value.trim() : '') || '-';
@@ -3355,6 +3748,7 @@ document.addEventListener('DOMContentLoaded', () => {
       clearInterval(updatePollTimer);
       updatePollTimer = null;
     }
+    updateOfflineProbeTick = 0;
   }
 
   function ensureUpdatePollingIfActive() {
@@ -3374,11 +3768,31 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     if (!updatePollTimer) {
-      updatePollTimer = setInterval(() => {
+      updatePollTimer = setInterval(async () => {
         if (currentConnected) {
+          updateOfflineProbeTick = 0;
           fetchAppUpdateStatus(true);
         } else {
-          refreshFromBg();
+          updateOfflineProbeTick += 1;
+          await refreshFromBg();
+          if (
+            !updateOfflineProbeInFlight &&
+            currentUpdateState &&
+            currentUpdateState.phase === 'installing' &&
+            updateOfflineProbeTick % 3 === 0
+          ) {
+            updateOfflineProbeInFlight = true;
+            try {
+              const probe = await apiRequest('/status', 'GET');
+              if (probe && probe.ok) {
+                await refreshFromBg();
+                await fetchAppUpdateStatus(true);
+              }
+            } finally {
+              updateOfflineProbeInFlight = false;
+            }
+          }
+          ensureUpdatePollingIfActive();
         }
       }, 650);
     }
@@ -3386,11 +3800,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
   async function fetchAppUpdateStatus(quiet = false) {
     if (!currentConnected) {
-      if (currentUpdateState && currentUpdateState.phase === 'installing') {
-        renderUpdateDrawerUI();
-        return null;
-      }
       renderUpdateDrawerUI();
+      ensureUpdatePollingIfActive();
       return null;
     }
     const res = await apiRequest('/app_update', 'POST', { action: 'status' });
@@ -3415,7 +3826,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const curVer = String(
       st.current_version ||
       (currentLastStatus && currentLastStatus.version) ||
-      '5.11.0'
+      '5.13.0'
     ).replace(/^v/i, '');
     const latestVer = String(st.latest_version || summary.latest_version || '').replace(/^v/i, '');
     const phase = String(st.phase || summary.phase || 'idle');
@@ -3460,6 +3871,9 @@ document.addEventListener('DOMContentLoaded', () => {
       if (phase === 'installing') {
         updateStatusText.classList.add('is-success');
         updateStatusText.textContent = t('popup.update.status_installing', { latest: latestVer || curVer });
+      } else if (phase === 'install_timeout') {
+        updateStatusText.classList.add('is-error');
+        updateStatusText.textContent = t('popup.update.status_install_timeout', { latest: latestVer || curVer });
       } else if (!currentConnected) {
         updateStatusText.textContent = t('popup.update.status_offline');
       } else if (phase === 'checking') {
@@ -3530,7 +3944,8 @@ document.addEventListener('DOMContentLoaded', () => {
     }
 
     if (btnUpdatePrimary) {
-      btnUpdatePrimary.disabled = !currentConnected || updateActionBusy || phase === 'checking' || phase === 'verifying' || phase === 'installing';
+      const allowOfflineRecovery = phase === 'install_timeout' && !currentConnected;
+      btnUpdatePrimary.disabled = (!currentConnected && !allowOfflineRecovery) || updateActionBusy || phase === 'checking' || phase === 'verifying' || phase === 'installing';
       btnUpdatePrimary.classList.toggle('btn-update-ready', phase === 'ready_to_install' && hasUpdate);
       if (phase === 'checking') {
         btnUpdatePrimary.dataset.state = 'busy';
@@ -3542,6 +3957,9 @@ document.addEventListener('DOMContentLoaded', () => {
       } else if (phase === 'installing') {
         btnUpdatePrimary.dataset.state = 'busy';
         setBtnLabel(btnUpdatePrimary, t('popup.update.installing_btn'));
+      } else if (allowOfflineRecovery) {
+        btnUpdatePrimary.dataset.state = 'idle';
+        setBtnLabel(btnUpdatePrimary, t('popup.update.start_app_btn'));
       } else if (phase === 'ready_to_install' && hasUpdate) {
         btnUpdatePrimary.dataset.state = 'ready';
         setBtnLabel(btnUpdatePrimary, t('popup.update.restart_update_btn', { latest: latestVer }));
@@ -3611,6 +4029,15 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   }
 
+  const syncOverlayInert = () => {
+    const anyOpen = Boolean(
+      (updateDrawer && !updateDrawer.hidden) ||
+      (donateDrawer && !donateDrawer.hidden) ||
+      (diagDrawer && !diagDrawer.hidden)
+    );
+    setBackgroundInert(anyOpen);
+  };
+
   const setUpdateOpen = (open) => {
     if (!updateDrawer) return;
     if (open) {
@@ -3622,9 +4049,11 @@ document.addEventListener('DOMContentLoaded', () => {
       versionBadge.classList.toggle('is-open', open);
       versionBadge.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
+    syncOverlayInert();
     if (open) {
       renderUpdateDrawerUI();
       fetchAppUpdateStatus(true);
+      if (btnUpdateClose) setTimeout(() => btnUpdateClose.focus(), 20);
     } else {
       stopUpdatePolling();
     }
@@ -3644,20 +4073,80 @@ document.addEventListener('DOMContentLoaded', () => {
       if (btnDonateMomo) btnDonateMomo.setAttribute('aria-expanded', 'false');
       if (donateMomoSub) donateMomoSub.textContent = t('popup.donate.momo_sub');
     }
+    syncOverlayInert();
+    if (open && btnDonateClose) {
+      setTimeout(() => btnDonateClose.focus(), 20);
+    }
   };
+
+  async function refreshDiagMinimapPreview() {
+    if (!diagMmMeta) return;
+    if (!currentConnected) {
+      if (diagMmImg) {
+        diagMmImg.hidden = true;
+        diagMmImg.removeAttribute('src');
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
+      diagMmMeta.textContent = t('popup.diag.mm_preview_offline');
+      return;
+    }
+    diagMmMeta.textContent = t('popup.diag.mm_preview_loading');
+    if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = true;
+    const res = await apiRequest('/minimap_preview', 'GET');
+    if (btnDiagMmRefresh) btnDiagMmRefresh.disabled = false;
+    if (!diagDrawer || diagDrawer.hidden) return;
+    const d = res && res.ok ? res.data : null;
+    if (d && d.available && typeof d.png_base64 === 'string' && d.png_base64) {
+      if (diagMmImg) {
+        diagMmImg.src = 'data:image/png;base64,' + d.png_base64;
+        diagMmImg.hidden = false;
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = true;
+      const modeLabel = d.hud_mode === 'gamepad' ? 'Gamepad' : 'Desktop';
+      const parts = [modeLabel];
+      if (d.game_res) parts.push(String(d.game_res));
+      if (d.hdr) parts.push('HDR');
+      if (d.state) parts.push(String(d.state));
+      diagMmMeta.textContent = parts.join(' · ');
+    } else {
+      if (diagMmImg) {
+        diagMmImg.hidden = true;
+        diagMmImg.removeAttribute('src');
+      }
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
+      const reason = d && d.reason ? String(d.reason) : '';
+      if (reason === 'standby') diagMmMeta.textContent = t('popup.diag.mm_preview_standby');
+      else if (reason === 'no_game') diagMmMeta.textContent = t('popup.diag.mm_preview_no_game');
+      else diagMmMeta.textContent = t('popup.diag.mm_preview_offline');
+    }
+  }
 
   const setDiagOpen = (open) => {
     if (!diagDrawer) return;
     if (open) {
       setDonateOpen(false);
       setUpdateOpen(false);
+    } else if (diagMmImg) {
+      diagMmImg.hidden = true;
+      diagMmImg.removeAttribute('src');
+      if (diagMmEmpty) diagMmEmpty.hidden = false;
     }
     diagDrawer.hidden = !open;
     if (btnDiagToggle) {
       btnDiagToggle.classList.toggle('is-open', open);
       btnDiagToggle.setAttribute('aria-expanded', open ? 'true' : 'false');
     }
+    syncOverlayInert();
+    if (open) {
+      refreshDiagMinimapPreview();
+    }
   };
+
+  if (btnDiagMmRefresh) {
+    btnDiagMmRefresh.addEventListener('click', () => {
+      refreshDiagMinimapPreview();
+    });
+  }
 
   for (const chip of diagCatChips) {
     chip.addEventListener('click', () => {
@@ -3816,16 +4305,26 @@ document.addEventListener('DOMContentLoaded', () => {
 
   if (btnUpdatePrimary) {
     btnUpdatePrimary.addEventListener('click', async () => {
-      if (!currentConnected || updateActionBusy) return;
+      if (updateActionBusy) return;
       const st = currentUpdateState || {};
       const phase = String(st.phase || 'idle');
+      if (!currentConnected && phase !== 'install_timeout') return;
       const hasUpdate = Boolean(st.has_update);
       const canOneClick = Boolean(st.can_one_click);
 
       updateActionBusy = true;
       renderUpdateDrawerUI();
       try {
-        if (phase === 'downloading') {
+        if (phase === 'install_timeout' && !currentConnected) {
+          const wakeRes = await sendBg({ kind: 'SET_ENGINE_POWER', active: true });
+          await refreshFromBg();
+          if (wakeRes && wakeRes.ok) {
+            await fetchAppUpdateStatus(true);
+          } else {
+            const errMsg = (wakeRes && wakeRes.error) || t('popup.update.status_offline');
+            showFeedback(t('popup.update.status_error', { error: errMsg }), 'error', 4200);
+          }
+        } else if (phase === 'downloading') {
           const res = await apiRequest('/app_update', 'POST', { action: 'cancel' });
           if (res && res.ok && res.data) currentUpdateState = res.data;
         } else if (phase === 'ready_to_install' && hasUpdate) {
@@ -3870,7 +4369,14 @@ document.addEventListener('DOMContentLoaded', () => {
   if (btnGuideOpen) {
     btnGuideOpen.addEventListener('click', () => {
       const lang = getActiveLang();
-      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}`);
+      const tabHashes = {
+        control: '#sec-popup',
+        tools: '#sec-routes',
+        wish: '#sec-wish',
+        settings: '#sec-hotkeys'
+      };
+      const hash = tabHashes[activeTabName] || '#sec-popup';
+      openExternalTab(`https://tuanminh26596.github.io/Genshin-helper/?lang=${lang}${hash}`);
     });
   }
 
@@ -3946,6 +4452,12 @@ document.addEventListener('DOMContentLoaded', () => {
       return;
     }
     if (e.key !== 'Escape' || activeRecordTarget || activeExtRecord) return;
+    if (routeImportTray && !routeImportTray.hidden) {
+      e.preventDefault();
+      routeImportTray.hidden = true;
+      if (btnRouteImport) btnRouteImport.focus();
+      return;
+    }
     if (updateDrawer && !updateDrawer.hidden) {
       e.preventDefault();
       setUpdateOpen(false);

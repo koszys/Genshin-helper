@@ -1109,8 +1109,14 @@ async function main() {
         is_underground: false
       });
       await waitUntil(
-        () => window.__ghPanToCalls.length > panToBefore && Boolean(document.querySelector('.gh-player-marker-wrap')),
-        { label: 'AppSample LIVE_POSITION panTo and player marker wrap' }
+        () => {
+          const w = document.querySelector('.gh-player-marker-wrap');
+          return window.__ghPanToCalls.length > panToBefore &&
+            Boolean(w) &&
+            parseFloat(w.style.getPropertyValue('--gh-dir')) === 180 &&
+            parseFloat(w.style.getPropertyValue('--gh-rot')) === 225;
+        },
+        { label: 'AppSample LIVE_POSITION panTo and rAF-settled player marker wrap' }
       );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const wrap = document.querySelector('.gh-player-marker-wrap');
@@ -1269,7 +1275,7 @@ async function main() {
       const CT = window.GHCoordTransform;
       const tf = CT.getTransform('appsample', 2);
 
-      // Part 1: verify canonical 11-element tuple columns + deduplicated icon_urls on existing /lan_pins snapshot
+      // Part 1: verify canonical 12-element tuple columns + deduplicated icon_urls/categories on existing /lan_pins snapshot
       const lanReqs0 = window.__ghRequests.filter((r) => r.path === '/lan_pins');
       const last0 = lanReqs0[lanReqs0.length - 1] && lanReqs0[lanReqs0.length - 1].body;
       const row301 = last0 && Array.isArray(last0.pins) ? last0.pins.find((r) => r[0] === 'appsample:301') : null;
@@ -1277,18 +1283,22 @@ async function main() {
       const iconUrls0 = last0 && Array.isArray(last0.icon_urls) ? last0.icon_urls : [];
       const schemaOk = Boolean(
         last0 &&
-        row301 && row301.length === 11 &&
+        row301 && row301.length === 12 &&
         row301[3] === 5 && row301[4] === null && row301[5] === 0 &&
         last0.names[row301[6]] === 'Anemoculus' &&
         row301[7] === 0 && row301[8] === 0 && row301[9] === 0 &&
         typeof row301[10] === 'number' && row301[10] >= 0 &&
         String(iconUrls0[row301[10]] || '').startsWith('https://') &&
-        row20413 && row20413.length === 11 &&
+        typeof row301[11] === 'number' && row301[11] >= 0 &&
+        Boolean(Array.isArray(last0.categories) && last0.categories[row301[11]]) &&
+        row20413 && row20413.length === 12 &&
         row20413[3] === 111 && row20413[4] === '10' && row20413[5] === 0 &&
         last0.names[row20413[6]] === 'Book' &&
         row20413[7] === 1 && row20413[8] === 1 && row20413[9] === 0 &&
         typeof row20413[10] === 'number' && row20413[10] >= 0 &&
-        String(iconUrls0[row20413[10]] || '').startsWith('https://')
+        String(iconUrls0[row20413[10]] || '').startsWith('https://') &&
+        typeof row20413[11] === 'number' && row20413[11] >= 0 &&
+        Boolean(Array.isArray(last0.categories) && last0.categories[row20413[11]])
       );
 
       // Part 2: reproduce shiinro's AppSample >2000 marker truncation (2200 Mondstadt o17 + 1900 marked Snezhnaya + 5 tail uncollected Snezhnaya)
@@ -1713,6 +1723,88 @@ async function main() {
       };
     })()`);
     record('appsample_routing_isolation_and_guest_mark_error', asMarkRes.ok, `ignoredAll=${asMarkRes.ignoredAll} detail="${asMarkRes.feedbackDetail}" toastVisible=${asMarkRes.toastVisible}`);
+
+    // (g2) Map 37 Temple of Space: hidden owner tab defers switch until visibilitychange + overlapping floor transitions
+    const asM37Res = await page.eval(`(async () => {
+      const adapter = window.__GH_MAP_PROVIDERS__.get('appsample');
+      const h = window.__ghFixtureHandles;
+      const st = h.store;
+      const prevOwner = window.__GH_BRIDGE__.isActiveOwner();
+      const origSwitchMap = adapter.switchMap;
+      const switched = [];
+      adapter.switchMap = (ctx, targetMapId) => { switched.push(Number(targetMapId)); return true; };
+      const origHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden') || Object.getOwnPropertyDescriptor(document, 'hidden');
+      const origFetch = window.fetch;
+      const setMockHidden = (val) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => val });
+      };
+      const restoreHidden = () => {
+        if (origHiddenDesc) Object.defineProperty(document, 'hidden', origHiddenDesc);
+        else delete document.hidden;
+      };
+      try {
+        // 1. Hidden owner tab defers switch (must NOT reload in background).
+        setMockHidden(true);
+        const isOwnerNow = window.__GH_BRIDGE__.isActiveOwner();
+        window.__ghSendServerEvent({
+          type: 'SYNC_POSITION_ONLY',
+          map_id: 37,
+          lat: 212.0,
+          lng: 2.0,
+          heading: 0,
+          zoom_ratio_t: 0.258,
+          is_underground: false
+        });
+        await new Promise((r) => setTimeout(r, 40));
+        const hiddenDeferred = switched.length === 0;
+
+        // 2. Becoming visible triggers deferred switch to Map 37 for owner tab.
+        setMockHidden(false);
+        document.dispatchEvent(new Event('visibilitychange'));
+        await new Promise((r) => setTimeout(r, 30));
+        const visibleSwitched = isOwnerNow ? (switched.length === 1 && switched[0] === 37) : (switched.length === 0);
+
+        // Restore Map 2 state so subsequent fixtures start cleanly.
+        window.__ghSendServerEvent({
+          type: 'SYNC_POSITION_ONLY',
+          map_id: 2,
+          lat: 0.0,
+          lng: 0.0,
+          heading: 0,
+          zoom_ratio_t: 0.5,
+          is_underground: false
+        });
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 3. Test overlapping Map 37 underground floor transitions via AppSampleAdapter.syncUnderground
+        const ctx = adapter.findContext();
+        const curMap = h.mapSync?.deps?.currentMap ? h.mapSync.deps.currentMap() : null;
+        const prevOverlays = curMap ? curMap.overlays : [];
+        const m37Overlays = [
+          { id: 286, groupId: 200, name: 'B1', bounds: { west: -0.15797, south: -0.04838, east: 0.10858, north: 0.18558 } },
+          { id: 288, groupId: 201, name: 'L1', bounds: { west: -0.01475, south: 0.03224, east: 0.00652, north: 0.05282 } },
+          { id: 291, groupId: 202, name: 'L1', bounds: { west: -0.01921, south: 0.02603, east: 0.01273, north: 0.05797 } },
+          { id: 290, groupId: 202, name: 'L2', bounds: { west: -0.035, south: 0.0367, east: -0.00307, north: 0.06929 } }
+        ];
+        if (curMap) curMap.overlays = m37Overlays;
+        const seq = [];
+        st.setState({ overlay: { mode: 'none' } });
+        for (const [ug, fid, gid] of [[true, 286, 200], [true, 288, 201], [true, 291, 202], [true, 290, 202], [false, null, null]]) {
+          adapter.syncUnderground(ctx, ug, { floorId: fid, groupId: gid, providerPoint: { x: -0.005, y: 0.045 } });
+          const ov = st.getState().overlay;
+          seq.push(ov.mode === 'group' ? (ov.groupId + ':' + ov.floorId) : ov.mode);
+        }
+        if (curMap) curMap.overlays = prevOverlays;
+        st.setState({ overlay: { mode: 'none' } });
+        const floorSeqOk = seq.join(',') === '200:286,201:288,202:291,202:290,none';
+        return { ok: hiddenDeferred && visibleSwitched && floorSeqOk, isOwnerNow, prevOwner, switched, hiddenDeferred, visibleSwitched, seq, floorSeqOk };
+      } finally {
+        adapter.switchMap = origSwitchMap;
+        restoreHidden();
+        window.fetch = origFetch;
+      }
+    })()`);
+    record('appsample_map37_deferred_owner_switch_and_floors', asM37Res.ok, JSON.stringify(asM37Res));
 
     // (h1) AppSample LAN_FOCUS_PIN: isolation, transformed camera focus, underground overlay & popup
     const asFocusRes = await page.eval(`(async () => {
@@ -2716,6 +2808,70 @@ async function main() {
     })()`);
     record('appsample_unmarkable_guard_and_nav_mark_feedback', asUnmarkableRes.ok, JSON.stringify(asUnmarkableRes));
 
+    // (g3) AppSample in-panel corner focus stars (no #gh-focus-bar, valid <span role="button"> inside <button>)
+    const asFocusStarsRes = await page.eval(`(async () => {
+      const h = window.__ghFixtureHandles;
+      const origTypes = [...h.store.getState().types];
+      const host = document.createElement('aside');
+      host.innerHTML = \`
+        <button type="button" aria-pressed="true" title="Anemoculus (65)" class="marker-btn-lg" id="gh-test-as-lg">
+          <img src="https://game-cdn.appsample.com/gim/markers/o5.png?v=3" alt="" width="32" height="32" />
+          <span>Anemoculus</span>
+        </button>
+        <button type="button" aria-pressed="true" title="Geoculus (131)" class="marker-btn-sm" id="gh-test-as-sm">
+          <img src="https://game-cdn.appsample.com/gim/markers/o6.png?v=3" alt="" width="32" height="32" />
+          <span>Geoculus</span>
+        </button>
+        <button type="button" aria-pressed="false" title="Electroculus (181)" class="marker-btn-lg" id="gh-test-as-off">
+          <img src="https://game-cdn.appsample.com/gim/markers/o194.png?v=3" alt="" width="32" height="32" />
+          <span>Electroculus</span>
+        </button>
+      \`;
+      document.body.appendChild(host);
+      let parentClicks = 0;
+      host.querySelectorAll('button').forEach((b) => b.addEventListener('click', () => { parentClicks += 1; }));
+      try {
+        h.store.setState({ types: ['o5', 'o6'] });
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-test-as-lg > .gh-filter-star-btn') && document.querySelector('#gh-test-as-sm > .gh-filter-star-btn')),
+          { label: 'AppSample corner focus stars mounted' }
+        );
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const lgStar = document.querySelector('#gh-test-as-lg > .gh-filter-star-btn');
+        const smStar = document.querySelector('#gh-test-as-sm > .gh-filter-star-btn');
+        const offStar = document.querySelector('#gh-test-as-off > .gh-filter-star-btn');
+        const nestedButtons = host.querySelectorAll('button button').length;
+        const validSpanRole = Boolean(lgStar && lgStar.tagName === 'SPAN' && lgStar.getAttribute('role') === 'button' && smStar && smStar.tagName === 'SPAN');
+        lgStar.click();
+        await waitUntil(
+          () => lgStar.classList.contains('is-active'),
+          { label: 'AppSample star active after click' }
+        );
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const clearOk = Boolean(clearBtn && clearBtn.style.display === 'inline-flex' && clearBtn.textContent === '★ 1 ×');
+        const parentUntouched = parentClicks === 0;
+        if (clearBtn) clearBtn.click();
+        await waitUntil(
+          () => !lgStar.classList.contains('is-active') && (!clearBtn || clearBtn.style.display === 'none'),
+          { label: 'AppSample focus cleared via dock badge' }
+        );
+        return {
+          ok: !hasFocusBar && nestedButtons === 0 && validSpanRole && !offStar && clearOk && parentUntouched,
+          hasFocusBar,
+          nestedButtons,
+          validSpanRole,
+          hasOffStar: Boolean(offStar),
+          clearOk,
+          parentClicks
+        };
+      } finally {
+        host.remove();
+        h.store.setState({ types: origTypes });
+      }
+    })()`);
+    record('appsample_in_panel_focus_stars', asFocusStarsRes.ok, JSON.stringify(asFocusStarsRes));
+
     // =========================================================================
     // 2. Kongying v3 Offline Fixture Suite (b, c, e, f, g)
     // =========================================================================
@@ -2768,8 +2924,11 @@ async function main() {
         camera_heading: 150
       });
       await waitUntil(
-        () => window.__ghPanToCalls.length > panToBefore,
-        { label: 'Kongying LIVE_POSITION panTo' }
+        () => window.__ghPanToCalls.length > panToBefore &&
+          Boolean(wrap) &&
+          parseFloat(wrap.style.getPropertyValue('--gh-dir')) === 120 &&
+          parseFloat(wrap.style.getPropertyValue('--gh-rot')) === 150,
+        { label: 'Kongying LIVE_POSITION panTo and rAF-settled heading' }
       );
       const panTo = window.__ghPanToCalls[window.__ghPanToCalls.length - 1] || null;
       const cssDirLive = wrap ? wrap.style.getPropertyValue('--gh-dir').trim() : null;
@@ -2826,7 +2985,7 @@ async function main() {
         rows.length === 6 &&
         rows.every((r) =>
           Array.isArray(r) &&
-          r.length === 11 &&
+          r.length === 12 &&
           typeof r[0] === 'string' && r[0].startsWith('kongying:') &&
           typeof r[1] === 'number' && typeof r[2] === 'number' &&
           typeof r[3] === 'number' &&
@@ -2836,6 +2995,8 @@ async function main() {
           (r[7] === 0 || r[7] === 1) &&
           typeof r[8] === 'number' && typeof r[9] === 'number' &&
           typeof r[10] === 'number' &&
+          typeof r[11] === 'number' && r[11] >= 0 &&
+          Boolean(Array.isArray(last.categories) && last.categories[r[11]]) &&
           Array.isArray(last.icon_urls)
         ) &&
         row1288 && row1288[4] === null && row1288[7] === 0 && row1288[8] === 0
@@ -3444,6 +3605,71 @@ async function main() {
       };
     })()`);
     record('kongying_parity_subscribe_routes_ug_and_lan_cap', kyAdvParityRes.ok, JSON.stringify(kyAdvParityRes));
+
+    // (g4) Kongying in-panel corner focus stars (.item_option.on -> .item_option_avatar > .gh-filter-star-btn)
+    const kyFocusStarsRes = await page.eval(`(async () => {
+      const ctx = window.__GH_BRIDGE__.getContext();
+      const origSel = ctx && ctx.mainStore && Array.isArray(ctx.mainStore.selected_item_list)
+        ? [...ctx.mainStore.selected_item_list]
+        : [];
+      const host = document.createElement('div');
+      host.className = 'item_selector';
+      host.innerHTML = \`
+        <div class="item_option row on" id="gh-test-ky-1">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/chest1.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Common Chest</span></div>
+        </div>
+        <div class="item_option row on" id="gh-test-ky-2">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/chest2.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Exquisite Chest</span></div>
+        </div>
+        <div class="item_option row" id="gh-test-ky-off">
+          <div class="item_option_avatar"><img src="https://assets.yuanshen.site/icons/off.png" alt="" /></div>
+          <div class="col"><span class="item_option_title">Sweet Flower</span></div>
+        </div>
+      \`;
+      document.body.appendChild(host);
+      let parentClicks = 0;
+      host.querySelectorAll('.item_option').forEach((el) => el.addEventListener('click', () => { parentClicks += 1; }));
+      try {
+        ctx.mainStore.selected_item_list = [
+          { name: 'Common Chest', iconUrl: 'https://assets.yuanshen.site/icons/chest1.png' },
+          { name: 'Exquisite Chest', iconUrl: 'https://assets.yuanshen.site/icons/chest2.png' }
+        ];
+        window.postMessage({ __gh_ext: true, dir: 'to-page', kind: 'GH_CMD_REFRESH_PINS' }, window.location.origin);
+        await waitUntil(
+          () => Boolean(document.querySelector('#gh-test-ky-1 .item_option_avatar > .gh-filter-star-btn') && document.querySelector('#gh-test-ky-2 .item_option_avatar > .gh-filter-star-btn')),
+          { label: 'Kongying corner focus stars mounted' }
+        );
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const star1 = document.querySelector('#gh-test-ky-1 .item_option_avatar > .gh-filter-star-btn');
+        const offStar = document.querySelector('#gh-test-ky-off .gh-filter-star-btn');
+        star1.click();
+        await waitUntil(
+          () => star1.classList.contains('is-active'),
+          { label: 'Kongying star active after click' }
+        );
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const clearOk = Boolean(clearBtn && clearBtn.style.display === 'inline-flex' && clearBtn.textContent === '★ 1 ×');
+        const parentUntouched = parentClicks === 0;
+        if (clearBtn) clearBtn.click();
+        await waitUntil(
+          () => !star1.classList.contains('is-active') && (!clearBtn || clearBtn.style.display === 'none'),
+          { label: 'Kongying focus cleared via dock badge' }
+        );
+        return {
+          ok: !hasFocusBar && !offStar && clearOk && parentUntouched,
+          hasFocusBar,
+          hasOffStar: Boolean(offStar),
+          clearOk,
+          parentClicks
+        };
+      } finally {
+        host.remove();
+        ctx.mainStore.selected_item_list = origSel;
+      }
+    })()`);
+    record('kongying_in_panel_focus_stars', kyFocusStarsRes.ok, JSON.stringify(kyFocusStarsRes));
 
     // =========================================================================
     // 3. HoYoLAB Isolation Suite (d)

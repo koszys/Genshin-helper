@@ -412,59 +412,55 @@ impl MapLocator {
             }
         }
 
-        // Case C: isolated sub-maps without a region hint.
-        if best.is_none()
-            && candidates.len() >= 2
-            && target_map_id.is_none()
-            && target_area_id.is_none()
-        {
+        // Case C: isolated sub-maps without a region hint, plus head-to-head challenge when
+        // Case B (Map 2) returns a weak match (<= 4 inliers) whose terrain disagrees.
+        if candidates.len() >= 2 && target_map_id.is_none() && target_area_id.is_none() {
             let probe_screen = (w as f64 * 0.5, h as f64 * 0.5);
-            let mut best_c_score = f64::NEG_INFINITY;
-            for &mid in &self.shared.map_order {
-                if mid == 2 {
-                    continue;
-                }
-                if is_ug_hint && ug_floors >= 2 && self.groups_for_map(mid).is_empty() {
-                    continue;
-                }
-                let Some(mdata) = self.db.map(mid) else {
-                    continue;
-                };
-                let strict_sub = ZoomSliderDetector::get_map_scale_for_dims(slider_res, mid, w, h);
-                let base_s = strict_sub.unwrap_or_else(|| map_base_scale_cfg(mid));
-                let all_idx: Vec<usize> = (0..mdata.waypoints.len()).collect();
-                if let Some((inl, sc, t_vec, rmse)) = self.match_single_map_with_ug(
+            if best.is_none() {
+                if let Some((mdata, inl, sc, t_vec, rmse, _)) = self.find_best_unhinted_submap(
                     candidates,
-                    mid,
-                    &mdata.waypoints,
-                    &all_idx,
-                    10,
+                    slider_res,
                     w,
                     h,
-                    base_s,
-                    None,
-                    None,
-                    false,
-                    strict_sub,
-                    Some(frame_gray),
-                    is_ug_hint,
-                    ug_floors,
-                ) && let Some(ts) = self.passes_unhinted_submap_guard(
                     frame_gray,
-                    mid,
-                    &inl,
-                    sc,
-                    t_vec,
                     probe_screen,
+                    None,
                     is_ug_hint,
                     ug_floors,
                 ) {
-                    let score = inl.len() as f64 * 150.0 + ts * 400.0 - (rmse * 5.0);
-                    if score > best_c_score {
-                        best_c_score = score;
-                        best = Some((mdata, inl, sc, t_vec, rmse));
-                    }
+                    best = Some((mdata, inl, sc, t_vec, rmse));
                 }
+            } else if !is_ug_hint
+                && self.has_terrain_for_map(2)
+                && let Some((mdata, ref inl, sc, t_vec, _)) = best
+                && mdata.id == 2
+                && inl.len() <= 4
+                && let Some(m2_ts) = self.score_terrain_alignment_checked(
+                    Some(frame_gray),
+                    2,
+                    sc,
+                    t_vec[0],
+                    t_vec[1],
+                    8,
+                )
+                && m2_ts < WEAK_MATCH_TERRAIN_REJECT_THRESH
+                && let Some((sub_meta, sub_inl, sub_sc, sub_t, sub_rmse, sub_ts)) = self
+                    .find_best_unhinted_submap(
+                        candidates,
+                        slider_res,
+                        w,
+                        h,
+                        frame_gray,
+                        probe_screen,
+                        None,
+                        is_ug_hint,
+                        ug_floors,
+                    )
+                && sub_inl.len() >= 3
+                && sub_ts >= SUBMAP_CHALLENGE_MIN_TERRAIN_SCORE
+                && sub_ts >= m2_ts + SUBMAP_CHALLENGE_MIN_TERRAIN_MARGIN
+            {
+                best = Some((sub_meta, sub_inl, sub_sc, sub_t, sub_rmse));
             }
         }
 
@@ -494,9 +490,12 @@ impl MapLocator {
             let t_sc = t_sc_opt.unwrap_or(0.0);
             let mut guard_overrode = false;
             if self.has_terrain_for_map(fb_mid)
-                && t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
                 && let Some(fb_scale) =
                     ZoomSliderDetector::get_map_scale_for_dims(slider_res, fb_mid, w, h)
+                && (t_sc < WEAK_MATCH_TERRAIN_CHECK_THRESH
+                    || (inl_len == 2
+                        && ((sc - fb_scale).abs() / fb_scale.max(1e-6)) > 0.025
+                        && t_sc < 0.55))
                 && let Some(alt) =
                     self.match_zero_waypoint_terrain(frame_gray, fb_mid, fb_scale, target_area_id)
             {
@@ -547,7 +546,7 @@ impl MapLocator {
                 (w as f64 * 0.5, h as f64 * 0.5),
                 layer_info.total_floors,
                 target_area_id,
-                known_scale_m2,
+                ZoomSliderDetector::get_map_scale_for_dims(slider_res, mdata.id, w, h),
                 200.0,
                 350.0,
             )
@@ -695,16 +694,18 @@ impl MapLocator {
         let ui = ui_scale_1440(frame_w, frame_h);
         let map_s = map_scale_1440(frame_h);
         let cell = scale * VOTE_CELL_PX_1440 * map_s;
+        let inv_cell = 1.0 / cell;
         let tol = scale * VOTE_TOL_PX_1440 * map_s;
         let offs: Vec<(f64, f64)> = idx.iter().map(|&i| icon_anchor_offset_px(wps[i].label_id, ui)).collect();
-        let mut bins: HashMap<(i64, i64), (u32, f64, f64)> = HashMap::new();
+        let mut bins: HashMap<(i64, i64), (u32, f64, f64)> =
+            HashMap::with_capacity((candidates.len() * idx.len()).min(2048));
         for c in candidates {
             for (k, &i) in idx.iter().enumerate() {
                 let (ox, oy) = offs[k];
                 let tx = wps[i].x_pos - scale * (c.0 + ox);
                 let ty = wps[i].y_pos - scale * (c.1 + oy);
                 let e = bins
-                    .entry(((tx / cell).floor() as i64, (ty / cell).floor() as i64))
+                    .entry(((tx * inv_cell).floor() as i64, (ty * inv_cell).floor() as i64))
                     .or_insert((0, 0.0, 0.0));
                 e.0 += 1;
                 e.1 += tx;
@@ -717,33 +718,38 @@ impl MapLocator {
         top.truncate(VOTE_TOP_BINS);
 
         // Verify: unique nearest-waypoint inliers within `max_d` for a translation center.
-        let collect_inliers = |center: [f64; 2], max_d: f64| -> (Vec<InlierPair<'a>>, f64) {
-            let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        let inv_scale_sq = 1.0 / (scale * scale);
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::with_capacity(candidates.len());
+        let mut used = vec![false; idx.len()];
+        let mut collect_inliers = |center: [f64; 2], max_d: f64| -> (Vec<InlierPair<'a>>, f64) {
+            let max_d_sq = max_d * max_d;
+            pairs.clear();
             for (ci, c) in candidates.iter().enumerate() {
-                let mut bestd = max_d;
+                let mut bestd2 = max_d_sq;
                 let mut bestk = None;
                 for (k, &i) in idx.iter().enumerate() {
                     let (ox, oy) = offs[k];
-                    let d = (wps[i].x_pos - (scale * (c.0 + ox) + center[0]))
-                        .hypot(wps[i].y_pos - (scale * (c.1 + oy) + center[1]));
-                    if d < bestd {
-                        bestd = d;
+                    let dx = wps[i].x_pos - (scale * (c.0 + ox) + center[0]);
+                    let dy = wps[i].y_pos - (scale * (c.1 + oy) + center[1]);
+                    let d2 = dx * dx + dy * dy;
+                    if d2 < bestd2 {
+                        bestd2 = d2;
                         bestk = Some(k);
                     }
                 }
                 if let Some(k) = bestk {
-                    pairs.push((bestd, ci, k));
+                    pairs.push((bestd2, ci, k));
                 }
             }
             pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let mut used = vec![false; idx.len()];
+            used.fill(false);
             let mut inl: Vec<InlierPair<'a>> = Vec::new();
             let mut sq = 0.0;
-            for (d, ci, k) in pairs {
+            for &(d2, ci, k) in &pairs {
                 if !used[k] {
                     used[k] = true;
                     inl.push((candidates[ci], &wps[idx[k]]));
-                    sq += (d / scale) * (d / scale);
+                    sq += d2 * inv_scale_sq;
                 }
             }
             let rmse = if inl.is_empty() {
@@ -768,10 +774,15 @@ impl MapLocator {
             return None;
         }
         // Runner-up = best hypothesis at a clearly different translation.
+        let sep_sq = (3.0 * cell) * (3.0 * cell);
         let runner = hyps
             .iter()
             .skip(1)
-            .find(|h| (h.1[0] - best.1[0]).hypot(h.1[1] - best.1[1]) > 3.0 * cell)
+            .find(|h| {
+                let dx = h.1[0] - best.1[0];
+                let dy = h.1[1] - best.1[1];
+                dx * dx + dy * dy > sep_sq
+            })
             .map_or(0, |h| h.0.len());
         if best.0.len() < runner + VOTE_MIN_MARGIN {
             return None;

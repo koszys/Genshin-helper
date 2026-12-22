@@ -17,7 +17,7 @@
 
   const CT = window.GHCoordTransform;
   const GH_TAB_ID = `gh_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
-  const SCRIPT_VERSION = '5.11.0';
+  const SCRIPT_VERSION = '5.13.0';
   const SCRIPT_BUILD = 'multi-provider-v7';
 
   // =========================================================================
@@ -206,6 +206,27 @@
       const markedCount = kongyingReadMarkedSet().size;
       const ug = ctx.vm && ctx.vm.underground_opacity ? 1 : 0;
       return `ky:${this.getCurrentMapId(ctx)}:${sel}:${markedCount}:${ug}`;
+    },
+    getActiveCategories(ctx) {
+      const list = (ctx && ctx.mainStore && Array.isArray(ctx.mainStore.selected_item_list))
+        ? ctx.mainStore.selected_item_list
+        : [];
+      const out = [];
+      const seen = new Set();
+      for (const it of list) {
+        if (!it || typeof it !== 'object') continue;
+        const name = String(it.name || '').trim();
+        if (!name || KONGYING_LANDMARK_RE.test(name)) continue;
+        const key = `cat:${name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        let icon = typeof it.iconUrl === 'string' ? it.iconUrl.trim() : '';
+        if (icon.startsWith('/') && window.location && window.location.origin) {
+          icon = `${window.location.origin}${icon}`;
+        }
+        out.push({ key, name, icon: icon.startsWith('https://') ? icon : '' });
+      }
+      return out;
     },
     collectVisiblePins(ctx, tf) {
       const mapId = this.getCurrentMapId(ctx);
@@ -992,6 +1013,23 @@
       const sid = Number(st.sid || 0);
       return `as:${this.getCurrentMapId(ctx)}:${types}:${foundSize}:${sid}`;
     },
+    getActiveCategories(ctx) {
+      const st = ctx && ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
+      const types = Array.isArray(st.types) ? st.types : [];
+      const out = [];
+      const seen = new Set();
+      for (const rawType of types) {
+        const typeCode = String(rawType || '').trim();
+        if (!typeCode || APPSAMPLE_LANDMARK_TYPES.has(typeCode)) continue;
+        const name = String(appsampleCategoryLabel(ctx, typeCode) || typeCode).trim();
+        if (!name) continue;
+        const key = `cat:${name.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push({ key, name, typeCode, icon: '' });
+      }
+      return out;
+    },
     collectVisiblePins(ctx, tf) {
       const mapId = this.getCurrentMapId(ctx);
       const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
@@ -1243,9 +1281,23 @@
       try {
         const st = ctx.store && typeof ctx.store.getState === 'function' ? ctx.store.getState() : {};
         const curMode = st.overlay && st.overlay.mode ? st.overlay.mode : 'none';
-        if (isUnderground && curMode === 'none') {
-          this.setFloor(ctx, { isSurface: false, providerPoint: opts && opts.providerPoint });
-        } else if (!isUnderground && curMode !== 'none') {
+        const curFloorId = st.overlay && st.overlay.floorId !== undefined && st.overlay.floorId !== null
+          ? Number(st.overlay.floorId) : 0;
+        const wantFloorId = opts && opts.floorId !== undefined && opts.floorId !== null
+          ? Number(opts.floorId) : 0;
+        if (isUnderground) {
+          const needsFloorChange = curMode === 'none' ||
+            (Number.isFinite(wantFloorId) && wantFloorId > 0 && curFloorId !== wantFloorId);
+          if (needsFloorChange) {
+            this.setFloor(ctx, {
+              isSurface: false,
+              floorId: opts && opts.floorId,
+              groupId: opts && opts.groupId,
+              floorName: opts && opts.floorName,
+              providerPoint: opts && opts.providerPoint
+            });
+          }
+        } else if (curMode !== 'none') {
           this.setFloor(ctx, { isSurface: true });
         }
       } catch (e) {}
@@ -1403,9 +1455,31 @@
   let routeBarEl = null;
   let lastObservedMapId = null;
   let lastCalibratedKey = '';
+  let lastCalibrationCheckTs = 0;
+  let lastCalibrationCheckMapId = null;
   let calibrationInFlight = false;
+  let pendingVisiblePanLl = null;
+  let pendingVisibleMapSwitch = null;
+  let lastHiddenHeadingState = null;
   let prevArrowAngle = null;
   let prevFovAngle = null;
+  const smoothAnim = {
+    rafId: null,
+    lastTs: 0,
+    ctx: null,
+    curLat: null,
+    curLng: null,
+    tgtLat: null,
+    tgtLng: null,
+    curDir: null,
+    tgtDir: null,
+    curRot: null,
+    tgtRot: null,
+    hasFov: false,
+    wantPan: false,
+    panLat: null,
+    panLng: null
+  };
   let isActiveOwnerTab = false;
   let lastMapSwitchTs = 0;
   let lastToastSpec = null;
@@ -1567,30 +1641,42 @@
         50% { transform: scale(1.08); }
       }
       @media (prefers-reduced-motion: reduce) {
-        .gh-target-reticle-svg { animation: none; }
+        .gh-target-reticle-svg,
+        .gh-player-pulse { animation: none !important; }
+      }
+      #gh-recenter-btn:focus-visible,
+      #gh-target-lock-pill :focus-visible,
+      #gh-popup-navigate-btn:focus-visible,
+      #gh-manual-loc-dock :focus-visible,
+      .gh-filter-star-btn:focus-visible {
+        outline: 2px solid #E4CF9F !important;
+        outline-offset: 2px !important;
       }
       #gh-recenter-btn {
-        position: fixed; right: 20px; bottom: 88px; z-index: 9998;
+        position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483645;
         display: none; align-items: center; gap: 6px;
         padding: 8px 14px; border-radius: 999px; border: 1px solid rgba(211,188,142,0.52);
-        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1 system-ui, sans-serif;
+        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1 'Be Vietnam Pro', system-ui, sans-serif;
         cursor: pointer; box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 6px 20px rgba(8,10,16,0.52);
       }
       #gh-recenter-btn.is-visible { display: inline-flex; }
       #gh-target-lock-pill {
-        position: fixed; left: 50%; bottom: 20px; transform: translateX(-50%); z-index: 9998;
+        position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%); z-index: 2147483644;
         display: none; align-items: center; gap: 8px; padding: 7px 12px;
         border-radius: 999px; border: 1px solid rgba(211,188,142,0.55);
-        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.2 system-ui, sans-serif;
+        background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.2 'Be Vietnam Pro', system-ui, sans-serif;
         box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 6px 22px rgba(8,10,16,0.55);
+        transition: bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1);
       }
+      body.gh-recenter-shown #gh-target-lock-pill { bottom: 68px; }
       #gh-target-lock-pill.is-visible { display: inline-flex; }
       #gh-target-lock-pill button {
-        border: 0; border-radius: 999px; padding: 3px 8px; cursor: pointer;
-        background: rgba(238, 130, 125, 0.88); color: #141822; font: 600 11px/1 system-ui, sans-serif;
+        border: 1px solid rgba(238, 130, 125, 0.62); border-radius: 999px; padding: 3px 9px; cursor: pointer;
+        background: rgba(238, 130, 125, 0.2); color: #FDE2E1; font: 600 11px/1 'Be Vietnam Pro', system-ui, sans-serif;
       }
+      #gh-target-lock-pill button:hover { background: rgba(238, 130, 125, 0.38); color: #FFFFFF; }
       #gh-mini-toast {
-        position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 10000;
+        position: fixed; top: 16px; left: 50%; transform: translateX(-50%); z-index: 2147483646;
         padding: 8px 14px; border-radius: 10px; border: 1px solid rgba(211,188,142,0.48);
         background: rgba(26, 30, 40, 0.94); color: #F2ECE0; font: 600 12px/1.35 system-ui, sans-serif;
         box-shadow: inset 0 0 0 1px rgba(211,188,142,0.14), 0 8px 24px rgba(8,10,16,0.55); opacity: 0; pointer-events: none;
@@ -1606,12 +1692,54 @@
       #gh-popup-navigate-btn.is-locked {
         border-color: rgba(238, 130, 125, 0.65); background: rgba(127, 29, 29, 0.85); color: #FDE8E8;
       }
+      body.gh-has-route-bar #gh-mini-toast { top: 62px; }
       body.gh-appsample-native-route #gh-route-bar { top: 56px; }
       body.gh-has-route-bar.gh-appsample-native-route #gh-mini-toast { top: 104px; }
       #gh-manual-loc-dock {
         position: fixed; left: 20px; bottom: 86px; z-index: 9998;
         display: inline-flex; align-items: center; gap: 6px; pointer-events: auto;
       }
+      .gh-filter-star-host { position: relative !important; }
+      .gh-filter-star-btn {
+        position: absolute; top: 2px; left: 2px; z-index: 4;
+        width: 22px; height: 22px; padding: 0; border-radius: 50%;
+        border: 1px solid rgba(211, 188, 142, 0.48);
+        background: rgba(21, 25, 35, 0.86); color: #F2ECE0;
+        font: 600 12px/1 'Be Vietnam Pro', system-ui, sans-serif;
+        display: inline-flex; align-items: center; justify-content: center;
+        cursor: pointer; opacity: 0.88;
+        box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+        transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+      }
+      .gh-filter-star-btn::after {
+        content: '';
+        position: absolute;
+        inset: -3px;
+      }
+      .gh-filter-star-btn:hover {
+        opacity: 1; transform: scale(1.08);
+        border-color: #E4CF9F; color: #E4CF9F; background: rgba(43, 50, 68, 0.96);
+      }
+      .gh-filter-star-btn.is-active {
+        opacity: 1; border-color: #E0AB58;
+        background: rgba(68, 52, 24, 0.96); color: #E4CF9F;
+        box-shadow: 0 0 6px rgba(224, 171, 88, 0.42);
+      }
+      .gh-filter-star-btn--compact {
+        top: 1px; left: 1px; width: 18px; height: 18px; font-size: 11px;
+      }
+      .gh-filter-item-focused {
+        box-shadow: inset 0 0 0 1.5px rgba(224, 171, 88, 0.85) !important;
+      }
+      #gh-focus-clear-btn {
+        display: none; align-items: center; gap: 4px; height: 30px; padding: 0 10px;
+        border-radius: 999px; border: 1px solid #E0AB58;
+        background: rgba(58, 42, 16, 0.94); color: #E4CF9F;
+        font: 600 12px/1 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
+        cursor: pointer; white-space: nowrap;
+        box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.2), 0 8px 20px rgba(8, 10, 16, 0.55);
+      }
+      #gh-focus-clear-btn:hover { background: rgba(82, 60, 22, 0.96); color: #F2ECE0; }
       #gh-manual-loc-btn, #gh-manual-lock-badge {
         display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 12px;
         border-radius: 999px; border: 1px solid rgba(211, 188, 142, 0.48);
@@ -1769,6 +1897,15 @@
       }
       #gh-route-drawer .gh-drawer-name { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
       #gh-route-drawer .gh-drawer-prog { flex-shrink: 0; font-size: 11px; color: #B0A89A; }
+      #gh-route-drawer .gh-drawer-age {
+        flex-shrink: 0; font-size: 10px; padding: 1px 5px; border-radius: 4px;
+        background: rgba(255, 255, 255, 0.06); color: #9E9689;
+        font-family: 'JetBrains Mono', Consolas, monospace;
+      }
+      #gh-route-drawer .gh-drawer-age.is-respawned {
+        background: rgba(82, 196, 160, 0.16); color: #52C4A0;
+        border: 1px solid rgba(82, 196, 160, 0.35);
+      }
       #gh-route-drawer .gh-drawer-reset {
         width: 22px; height: 22px; flex-shrink: 0; margin: 0; padding: 0;
         border: 1px solid rgba(211, 188, 142, 0.24); border-radius: 6px; background: #222836;
@@ -1889,6 +2026,7 @@
         routeInspecting = false;
         autoPanPinned = true;
         btn.classList.remove('is-visible');
+        if (document.body) document.body.classList.remove('gh-recenter-shown');
         if (activeWebRoute && activeWebRoute.active) {
           renderRouteBar(activeWebRoute);
         }
@@ -1906,7 +2044,9 @@
       btn.textContent = `⌖ ${labelText}`;
       btn.title = tr('page.unpin.recenter_title', null, 'Resume auto-following player position');
       btn.setAttribute('aria-label', labelText);
-      btn.classList.toggle('is-visible', !autoPanPinned && Boolean(lastCanonicalPos));
+      const showRecenter = !autoPanPinned && Boolean(lastCanonicalPos);
+      btn.classList.toggle('is-visible', showRecenter);
+      if (document.body) document.body.classList.toggle('gh-recenter-shown', showRecenter);
     }
   }
 
@@ -2040,6 +2180,17 @@
       });
       manualLocDockEl.appendChild(setBtn);
       manualLocDockEl.appendChild(lockBadge);
+      const focusClearBtn = document.createElement('button');
+      focusClearBtn.id = 'gh-focus-clear-btn';
+      focusClearBtn.type = 'button';
+      focusClearBtn.style.display = 'none';
+      focusClearBtn.addEventListener('click', (evt) => {
+        evt.preventDefault();
+        evt.stopPropagation();
+        if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+        clearAllFocusKeys(activeAdapter.getCurrentMapId(getLiveContext()));
+      });
+      manualLocDockEl.appendChild(focusClearBtn);
       root.appendChild(manualLocDockEl);
     }
     const setBtn = manualLocDockEl.querySelector('#gh-manual-loc-btn');
@@ -2061,6 +2212,17 @@
         lockBadge.style.display = 'none';
       }
     }
+    try {
+      let leftPx = 20;
+      const sideEl = document.querySelector('aside, [class*="sidebar"], [class*="drawer-left"]');
+      if (sideEl && typeof sideEl.getBoundingClientRect === 'function' && window.innerWidth > 560) {
+        const r = sideEl.getBoundingClientRect();
+        if (r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
+          leftPx = Math.min(Math.round(r.right) + 12, Math.max(20, window.innerWidth - 260));
+        }
+      }
+      manualLocDockEl.style.left = `${leftPx}px`;
+    } catch (_) {}
   }
 
   function renderManualLocBanner() {
@@ -2265,7 +2427,7 @@
     const onPickClick = (ev) => {
       if (!manualPickMode || ev.button !== 0) return;
       const target = ev.target;
-      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
+      if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn, .leaflet-control-container, [class*="underground"], [class*="floor"]')) {
         return;
       }
       const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
@@ -2337,6 +2499,10 @@
     if (document.getElementById('gh-target-lock-pill')) {
       renderTargetLockPill();
     }
+    if (typeof renderFocusStars === 'function') {
+      const fCtx = getLiveContext();
+      if (fCtx) renderFocusStars(fCtx, activeAdapter.getCurrentMapId(fCtx));
+    }
     syncPopupNavigateButtonState();
     if (activeWebRoute && activeWebRoute.active) {
       renderRouteBar(activeWebRoute);
@@ -2376,6 +2542,8 @@
       const distPx = Math.hypot(pt.clientX - downX, pt.clientY - downY);
       if (heldMs > 100 && distPx > 20) {
         autoPanPinned = false;
+        smoothAnim.wantPan = false;
+        cancelSmoothAnim();
         ensureRecenterBtn();
       }
     };
@@ -2389,6 +2557,9 @@
   }
 
   function cleanupMapOverlays() {
+    cancelSmoothAnim();
+    smoothAnim.ctx = null;
+    smoothAnim.wantPan = false;
     try {
       if (playerMarker && typeof playerMarker.remove === 'function') playerMarker.remove();
     } catch (e) {}
@@ -2451,6 +2622,17 @@
   async function ensureCalibrated(ctx, force = false) {
     if (!ctx || calibrationInFlight) return;
     const mapId = activeAdapter.getCurrentMapId(ctx);
+    const nowTs = Date.now();
+    if (
+      !force &&
+      lastCalibrationCheckMapId === mapId &&
+      lastCalibratedKey.startsWith(`${activeAdapter.id}:${mapId}:`) &&
+      (nowTs - lastCalibrationCheckTs) < 15000
+    ) {
+      return;
+    }
+    lastCalibrationCheckTs = nowTs;
+    lastCalibrationCheckMapId = mapId;
     const anchors = activeAdapter.collectCalibrationAnchors(ctx, mapId);
     const key = `${activeAdapter.id}:${mapId}:${anchors.length}`;
     if (!force && key === lastCalibratedKey) return;
@@ -2554,9 +2736,156 @@
     return wrap;
   }
 
-  function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg) {
+  function cancelSmoothAnim() {
+    if (smoothAnim.rafId !== null) {
+      try { cancelAnimationFrame(smoothAnim.rafId); } catch (e) {}
+      smoothAnim.rafId = null;
+    }
+    smoothAnim.lastTs = 0;
+  }
+
+  function applyPlayerMarkerPose(ll, dir, hasFov, rot) {
+    if (playerMarker && typeof playerMarker.setLatLng === 'function') {
+      playerMarker.setLatLng(ll);
+    } else if (playerDomEl && activeCtx && activeCtx.map && typeof activeCtx.map.latLngToLayerPoint === 'function') {
+      const pt = activeCtx.map.latLngToLayerPoint(ll);
+      playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+    }
+    const rootEl = playerMarker && typeof playerMarker.getElement === 'function'
+      ? playerMarker.getElement()
+      : playerDomEl;
+    const wrap = rootEl && rootEl.querySelector
+      ? (rootEl.classList.contains('gh-player-marker-wrap') ? rootEl : rootEl.querySelector('.gh-player-marker-wrap'))
+      : null;
+    if (wrap) {
+      wrap.style.setProperty('--gh-dir', dir.toFixed(1));
+      wrap.style.setProperty('--gh-rot', rot.toFixed(1));
+      wrap.classList.toggle('gh-has-fov', hasFov);
+    }
+  }
+
+  function smoothAnimTick(ts) {
+    smoothAnim.rafId = null;
+    if (document.hidden || !smoothAnim.ctx || !smoothAnim.ctx.map) {
+      smoothAnim.lastTs = 0;
+      return;
+    }
+    const rawDt = smoothAnim.lastTs ? (ts - smoothAnim.lastTs) / 1000 : 1 / 60;
+    smoothAnim.lastTs = ts;
+    const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 1 / 60));
+    const posAlpha = 1 - Math.exp(-dt * 14);
+    const angAlpha = 1 - Math.exp(-dt * 18);
+    const panAlpha = 1 - Math.exp(-dt * 12);
+
+    if (smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+      if (smoothAnim.curLat === null || smoothAnim.curLng === null) {
+        smoothAnim.curLat = smoothAnim.tgtLat;
+        smoothAnim.curLng = smoothAnim.tgtLng;
+      } else {
+        smoothAnim.curLat += (smoothAnim.tgtLat - smoothAnim.curLat) * posAlpha;
+        smoothAnim.curLng += (smoothAnim.tgtLng - smoothAnim.curLng) * posAlpha;
+      }
+    }
+    if (smoothAnim.tgtDir !== null) {
+      smoothAnim.curDir = smoothAnim.curDir === null
+        ? smoothAnim.tgtDir
+        : smoothAnim.curDir + (smoothAnim.tgtDir - smoothAnim.curDir) * angAlpha;
+    }
+    if (smoothAnim.hasFov && smoothAnim.tgtRot !== null) {
+      smoothAnim.curRot = smoothAnim.curRot === null
+        ? smoothAnim.tgtRot
+        : smoothAnim.curRot + (smoothAnim.tgtRot - smoothAnim.curRot) * angAlpha;
+    }
+
+    const posSpan = Math.max(Math.abs(smoothAnim.tgtLat || 0), Math.abs(smoothAnim.tgtLng || 0), 1);
+    const posEps = posSpan > 10 ? 0.08 : 1e-6;
+    const posErr = (smoothAnim.curLat !== null && smoothAnim.tgtLat !== null)
+      ? Math.hypot(smoothAnim.tgtLat - smoothAnim.curLat, smoothAnim.tgtLng - smoothAnim.curLng)
+      : 0;
+    const dirErr = (smoothAnim.curDir !== null && smoothAnim.tgtDir !== null)
+      ? Math.abs(smoothAnim.tgtDir - smoothAnim.curDir)
+      : 0;
+    const rotErr = (smoothAnim.hasFov && smoothAnim.curRot !== null && smoothAnim.tgtRot !== null)
+      ? Math.abs(smoothAnim.tgtRot - smoothAnim.curRot)
+      : 0;
+
+    if (posErr < posEps && smoothAnim.tgtLat !== null) {
+      smoothAnim.curLat = smoothAnim.tgtLat;
+      smoothAnim.curLng = smoothAnim.tgtLng;
+    }
+    if (dirErr < 0.15 && smoothAnim.tgtDir !== null) smoothAnim.curDir = smoothAnim.tgtDir;
+    if (rotErr < 0.15 && smoothAnim.hasFov && smoothAnim.tgtRot !== null) smoothAnim.curRot = smoothAnim.tgtRot;
+
+    let panErr = 0;
+    if (smoothAnim.wantPan && autoPanPinned && !routeInspecting && smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+      const map = smoothAnim.ctx.map;
+      const curC = typeof map.getCenter === 'function' ? map.getCenter() : null;
+      const baseLat = smoothAnim.panLat !== null ? smoothAnim.panLat : (curC ? curC.lat : smoothAnim.tgtLat);
+      const baseLng = smoothAnim.panLng !== null ? smoothAnim.panLng : (curC ? curC.lng : smoothAnim.tgtLng);
+      const nLat = baseLat + (smoothAnim.tgtLat - baseLat) * panAlpha;
+      const nLng = baseLng + (smoothAnim.tgtLng - baseLng) * panAlpha;
+      panErr = Math.hypot(smoothAnim.tgtLat - nLat, smoothAnim.tgtLng - nLng);
+      const fLat = panErr < posEps ? smoothAnim.tgtLat : nLat;
+      const fLng = panErr < posEps ? smoothAnim.tgtLng : nLng;
+      if (Math.hypot(fLat - baseLat, fLng - baseLng) >= posEps * 0.25) {
+        smoothAnim.panLat = fLat;
+        smoothAnim.panLng = fLng;
+        if (typeof map.panTo === 'function') {
+          map.panTo([fLat, fLng], { animate: false });
+        }
+      }
+      if (panErr < posEps) panErr = 0;
+    }
+
+    if (smoothAnim.curLat !== null && smoothAnim.curLng !== null) {
+      const llNow = [smoothAnim.curLat, smoothAnim.curLng];
+      lastPlayerState = { ll: llNow };
+      applyPlayerMarkerPose(llNow, smoothAnim.curDir || 0, smoothAnim.hasFov, smoothAnim.curRot || 0);
+    }
+
+    if (posErr >= posEps || panErr >= posEps || dirErr >= 0.15 || rotErr >= 0.15) {
+      smoothAnim.rafId = requestAnimationFrame(smoothAnimTick);
+    } else {
+      smoothAnim.lastTs = 0;
+    }
+  }
+
+  function scheduleSmoothAnim() {
+    if (document.hidden || typeof requestAnimationFrame !== 'function') return;
+    if (smoothAnim.rafId === null) {
+      smoothAnim.rafId = requestAnimationFrame(smoothAnimTick);
+    }
+  }
+
+  function updatePlayerMarker(ctx, leafletLatLng, headingDeg, cameraHeadingDeg, opts = null) {
     if (!ctx || !ctx.map || !leafletLatLng) return;
     const map = ctx.map;
+    const dir = Number.isFinite(headingDeg) ? unwrapAngle(prevArrowAngle, headingDeg) : (prevArrowAngle || 0);
+    prevArrowAngle = dir;
+    const hasFov = Number.isFinite(cameraHeadingDeg);
+    const rot = hasFov ? unwrapAngle(prevFovAngle, cameraHeadingDeg) : (prevFovAngle || 0);
+    if (hasFov) prevFovAngle = rot;
+
+    const animate = Boolean(opts && opts.animate && !document.hidden);
+    const snapNow = !animate || smoothAnim.ctx !== ctx || smoothAnim.curLat === null || smoothAnim.curLng === null;
+    smoothAnim.ctx = ctx;
+    smoothAnim.tgtLat = leafletLatLng[0];
+    smoothAnim.tgtLng = leafletLatLng[1];
+    smoothAnim.tgtDir = dir;
+    smoothAnim.tgtRot = rot;
+    smoothAnim.hasFov = hasFov;
+    if (snapNow) {
+      smoothAnim.curLat = leafletLatLng[0];
+      smoothAnim.curLng = leafletLatLng[1];
+      smoothAnim.curDir = dir;
+      smoothAnim.curRot = rot;
+    }
+    lastHiddenHeadingState = { ll: leafletLatLng, heading: headingDeg, cameraHeading: cameraHeadingDeg };
+    if (document.hidden) {
+      cancelSmoothAnim();
+      return;
+    }
+
     let pane = typeof map.getPane === 'function' ? map.getPane('ghPlayerPane') : null;
     if (!pane && typeof map.createPane === 'function') {
       pane = map.createPane('ghPlayerPane');
@@ -2566,23 +2895,18 @@
       }
     }
 
-    const dir = Number.isFinite(headingDeg) ? unwrapAngle(prevArrowAngle, headingDeg) : (prevArrowAngle || 0);
-    prevArrowAngle = dir;
-    const hasFov = Number.isFinite(cameraHeadingDeg);
-    const rot = hasFov ? unwrapAngle(prevFovAngle, cameraHeadingDeg) : (prevFovAngle || 0);
-    if (hasFov) prevFovAngle = rot;
-
     const applyVars = (rootEl) => {
       const wrap = rootEl && rootEl.querySelector ? (rootEl.classList.contains('gh-player-marker-wrap') ? rootEl : rootEl.querySelector('.gh-player-marker-wrap')) : null;
       if (!wrap) return;
-      wrap.style.setProperty('--gh-dir', dir.toFixed(1));
-      wrap.style.setProperty('--gh-rot', rot.toFixed(1));
+      wrap.style.setProperty('--gh-dir', smoothAnim.curDir.toFixed(1));
+      wrap.style.setProperty('--gh-rot', smoothAnim.curRot.toFixed(1));
       wrap.classList.toggle('gh-has-fov', hasFov);
     };
 
+    const drawLl = [smoothAnim.curLat, smoothAnim.curLng];
     if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
       if (!playerMarker) {
-        playerMarker = window.L.marker(leafletLatLng, {
+        playerMarker = window.L.marker(drawLl, {
           icon: window.L.divIcon({
             className: 'gh-player-leaflet-icon',
             html: buildPlayerMarkerHtml(),
@@ -2593,10 +2917,11 @@
           zIndexOffset: 9000,
           pane: pane ? 'ghPlayerPane' : undefined
         }).addTo(map);
-      } else {
-        playerMarker.setLatLng(leafletLatLng);
+      } else if (snapNow) {
+        playerMarker.setLatLng(drawLl);
       }
       applyVars(typeof playerMarker.getElement === 'function' ? playerMarker.getElement() : null);
+      if (!snapNow || smoothAnim.wantPan) scheduleSmoothAnim();
       return;
     }
 
@@ -2620,12 +2945,15 @@
       map.on('move zoom viewreset zoomend', playerMoveHandler);
       playerBoundMap = map;
     }
-    lastPlayerState = { ll: leafletLatLng };
+    lastPlayerState = { ll: drawLl };
     if (playerDomEl && typeof map.latLngToLayerPoint === 'function') {
-      const pt = map.latLngToLayerPoint(leafletLatLng);
-      playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+      if (snapNow) {
+        const pt = map.latLngToLayerPoint(drawLl);
+        playerDomEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+      }
       applyVars(playerDomEl);
     }
+    if (!snapNow || smoothAnim.wantPan) scheduleSmoothAnim();
   }
 
   const TARGET_PANE_NAME = 'ghTargetPane';
@@ -2958,6 +3286,307 @@
   // 4. Nearby Pins Feed, LAN Snapshot & TSP Route Overlay
   // =========================================================================
 
+  let activeFocusKeys = new Set();
+  let loadedFocusMapKey = '';
+  let isSyncingFocusStars = false;
+  let focusSidebarObserver = null;
+  let focusSidebarObservedEl = null;
+  let focusSidebarObserverTimer = null;
+
+  function ensureFocusKeysLoaded(mapId) {
+    const key = `gh_focus_keys_v1:${activeAdapter.id}:${Number(mapId) || 2}`;
+    if (loadedFocusMapKey === key) return key;
+    loadedFocusMapKey = key;
+    activeFocusKeys = new Set();
+    try {
+      const raw = sessionStorage.getItem(key);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (typeof item === 'string' && item.trim() && item.trim().length <= 64) {
+              activeFocusKeys.add(item.trim().toLowerCase());
+            }
+            if (activeFocusKeys.size >= 256) break;
+          }
+        }
+      }
+    } catch (e) {}
+    return key;
+  }
+
+  function persistFocusKeys(mapId) {
+    try {
+      sessionStorage.setItem(
+        `gh_focus_keys_v1:${activeAdapter.id}:${Number(mapId) || 2}`,
+        JSON.stringify(Array.from(activeFocusKeys))
+      );
+    } catch (e) {}
+  }
+
+  function pinMatchesFocusSet(pin, focusSet) {
+    if (!focusSet || focusSet.size === 0) return true;
+    const lid = Number(pin.label_id);
+    if (Number.isFinite(lid) && lid > 0 && focusSet.has(`id:${lid}`)) return true;
+    const cat = String(pin.category || '').trim().toLowerCase();
+    return Boolean(cat && (focusSet.has(cat) || focusSet.has(`cat:${cat}`)));
+  }
+
+  function clearInjectedFocusStars() {
+    try {
+      document.querySelectorAll('.gh-filter-star-btn').forEach((el) => el.remove());
+      document.querySelectorAll('.gh-filter-star-host').forEach((el) => el.classList.remove('gh-filter-star-host'));
+      document.querySelectorAll('.gh-filter-item-focused').forEach((el) => el.classList.remove('gh-filter-item-focused'));
+    } catch (e) {}
+  }
+
+  function toggleFocusKey(catKey, mapId) {
+    if (!catKey) return;
+    ensureFocusKeysLoaded(mapId);
+    if (activeFocusKeys.has(catKey)) activeFocusKeys.delete(catKey);
+    else if (activeFocusKeys.size < 256) activeFocusKeys.add(catKey);
+    persistFocusKeys(mapId);
+    const curCtx = getLiveContext();
+    renderFocusStars(curCtx, mapId);
+    if (curCtx) pushNearbyPins(curCtx, { force: true, userInitiated: true });
+  }
+
+  function clearAllFocusKeys(mapId) {
+    ensureFocusKeysLoaded(mapId);
+    if (activeFocusKeys.size === 0) return;
+    activeFocusKeys.clear();
+    persistFocusKeys(mapId);
+    const curCtx = getLiveContext();
+    renderFocusStars(curCtx, mapId);
+    if (curCtx) pushNearbyPins(curCtx, { force: true, userInitiated: true });
+  }
+
+  function syncFocusClearBadge(inRoute) {
+    try {
+      let btn = document.getElementById('gh-focus-clear-btn');
+      const dock = document.getElementById('gh-manual-loc-dock');
+      if (!btn && dock) {
+        btn = document.createElement('button');
+        btn.id = 'gh-focus-clear-btn';
+        btn.type = 'button';
+        btn.addEventListener('click', (evt) => {
+          evt.preventDefault();
+          evt.stopPropagation();
+          if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+          clearAllFocusKeys(activeAdapter.getCurrentMapId(getLiveContext()));
+        });
+        dock.appendChild(btn);
+      }
+      if (!btn) return;
+      const count = (!inRoute && activeFocusKeys) ? activeFocusKeys.size : 0;
+      if (count > 0) {
+        btn.textContent = `★ ${count} ×`;
+        btn.title = tr('page.focus.clear_title', { count }, `Focusing ${count} categories — Click to clear all`);
+        btn.style.display = 'inline-flex';
+      } else {
+        btn.style.display = 'none';
+      }
+    } catch (e) {}
+  }
+
+  function attachFocusSidebarObserver() {
+    if (typeof MutationObserver !== 'function') return;
+    const root = document.querySelector('aside, .item_selector, #q-app') || document.body;
+    if (!root) return;
+    if (focusSidebarObservedEl === root && focusSidebarObserver) return;
+    if (focusSidebarObserver) {
+      try { focusSidebarObserver.disconnect(); } catch (e) {}
+      focusSidebarObserver = null;
+    }
+    focusSidebarObservedEl = root;
+    const isFilterNode = (node) => {
+      if (!node || node.nodeType !== 1) return false;
+      if (node.matches && node.matches('.marker-btn-lg, .marker-btn-sm, .item_option')) return true;
+      if (node.querySelector && node.querySelector('.marker-btn-lg, .marker-btn-sm, .item_option')) return true;
+      if (node.closest && node.closest('.marker-btn-lg, .marker-btn-sm, .item_option')) return true;
+      return false;
+    };
+    focusSidebarObserver = new MutationObserver((mutations) => {
+      if (isSyncingFocusStars) return;
+      let relevant = false;
+      for (let i = 0; i < mutations.length; i++) {
+        const m = mutations[i];
+        if (!m) continue;
+        if (m.type === 'attributes' && isFilterNode(m.target)) {
+          relevant = true;
+          break;
+        }
+        if (m.type === 'childList' && (isFilterNode(m.target) || Array.from(m.addedNodes || []).some(isFilterNode))) {
+          relevant = true;
+          break;
+        }
+      }
+      if (!relevant) return;
+      if (focusSidebarObserverTimer) clearTimeout(focusSidebarObserverTimer);
+      focusSidebarObserverTimer = setTimeout(() => {
+        focusSidebarObserverTimer = null;
+        const curCtx = getLiveContext();
+        if (curCtx) renderFocusStars(curCtx, activeAdapter.getCurrentMapId(curCtx));
+      }, 100);
+    });
+    focusSidebarObserver.observe(root, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ['aria-pressed', 'class'],
+    });
+  }
+
+  function mountProviderFocusStar(hostEl, catKey, opts, mapId) {
+    const useSpan = Boolean(opts && opts.useSpan);
+    const compact = Boolean(opts && opts.compact);
+    const isActive = activeFocusKeys.has(catKey);
+    hostEl.classList.add('gh-filter-star-host');
+    let star = hostEl.querySelector(':scope > .gh-filter-star-btn');
+    if (!star) {
+      star = document.createElement(useSpan ? 'span' : 'button');
+      if (useSpan) {
+        star.setAttribute('role', 'button');
+        star.setAttribute('tabindex', '0');
+      } else {
+        star.type = 'button';
+      }
+      star.className = 'gh-filter-star-btn' + (compact ? ' gh-filter-star-btn--compact' : '');
+      const block = (ev) => {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+      };
+      star.addEventListener('pointerdown', block, true);
+      star.addEventListener('mousedown', block, true);
+      star.addEventListener('click', (ev) => {
+        block(ev);
+        toggleFocusKey(star.dataset.ghFocusKey, star.dataset.ghFocusMapId || mapId);
+      });
+      if (useSpan) {
+        star.addEventListener('keydown', (ev) => {
+          if (ev.key === 'Enter' || ev.key === ' ') {
+            block(ev);
+            toggleFocusKey(star.dataset.ghFocusKey, star.dataset.ghFocusMapId || mapId);
+          }
+        });
+      }
+      hostEl.appendChild(star);
+    }
+    star.dataset.ghFocusKey = catKey;
+    star.dataset.ghFocusMapId = String(mapId);
+    star.classList.toggle('is-active', isActive);
+    star.classList.toggle('gh-filter-star-btn--compact', compact);
+    star.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+    const tip = isActive
+      ? tr('page.focus.star_remove', null, 'Remove HUD focus from this category')
+      : tr('page.focus.star_add', null, 'Star to focus HUD on this category (use Alt+V for others)');
+    star.setAttribute('title', tip);
+    star.setAttribute('aria-label', tip);
+    star.textContent = isActive ? '★' : '☆';
+  }
+
+  function renderFocusStars(ctx, mapId) {
+    if (isSyncingFocusStars) return;
+    isSyncingFocusStars = true;
+    try {
+      ensureFocusKeysLoaded(mapId);
+      const inRoute = Boolean(activeWebRoute && activeWebRoute.active);
+      const cats = (!inRoute && typeof activeAdapter.getActiveCategories === 'function')
+        ? activeAdapter.getActiveCategories(ctx)
+        : [];
+      if (!inRoute && cats.length > 0 && activeFocusKeys.size > 0) {
+        const valid = new Set(cats.map((c) => c.key));
+        let pruned = false;
+        for (const k of Array.from(activeFocusKeys)) {
+          if (!valid.has(k)) {
+            activeFocusKeys.delete(k);
+            pruned = true;
+          }
+        }
+        if (pruned) persistFocusKeys(mapId);
+      }
+      attachFocusSidebarObserver();
+
+      if (inRoute || cats.length < 2) {
+        clearInjectedFocusStars();
+        syncFocusClearBadge(true);
+        return;
+      }
+
+      if (activeAdapter.id === 'appsample') {
+        const byType = new Map();
+        const byName = new Map();
+        for (const cat of cats) {
+          if (cat.typeCode) byType.set(String(cat.typeCode).trim().toLowerCase(), cat);
+          if (cat.name) byName.set(String(cat.name).trim().toLowerCase(), cat);
+        }
+        const btns = document.querySelectorAll('button.marker-btn-lg, button.marker-btn-sm');
+        for (let i = 0; i < btns.length; i++) {
+          const btn = btns[i];
+          if (btn.getAttribute('aria-pressed') !== 'true') {
+            const oldStar = btn.querySelector(':scope > .gh-filter-star-btn');
+            if (oldStar) oldStar.remove();
+            btn.classList.remove('gh-filter-star-host', 'gh-filter-item-focused');
+            continue;
+          }
+          const img = btn.querySelector('img');
+          const m = img && img.src ? String(img.src).match(/\/markers\/([a-z0-9_-]+)\./i) : null;
+          const typeCode = m ? m[1].toLowerCase() : '';
+          const titleRaw = (btn.getAttribute('title') || '').replace(/\u00a0/g, ' ').replace(/\s*\(\d+\)\s*$/, '').trim().toLowerCase();
+          const cat = (typeCode && byType.get(typeCode)) || (titleRaw && byName.get(titleRaw)) || null;
+          if (!cat) {
+            const oldStar = btn.querySelector(':scope > .gh-filter-star-btn');
+            if (oldStar) oldStar.remove();
+            btn.classList.remove('gh-filter-star-host', 'gh-filter-item-focused');
+            continue;
+          }
+          mountProviderFocusStar(
+            btn,
+            cat.key,
+            { useSpan: true, compact: btn.classList.contains('marker-btn-sm') },
+            mapId
+          );
+          btn.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+        }
+      } else if (activeAdapter.id === 'kongying') {
+        const byName = new Map();
+        for (const cat of cats) {
+          if (cat.name) byName.set(String(cat.name).trim().toLowerCase(), cat);
+        }
+        const opts = document.querySelectorAll('.item_option');
+        for (let i = 0; i < opts.length; i++) {
+          const el = opts[i];
+          const avatar = el.querySelector('.item_option_avatar') || el;
+          if (!el.classList.contains('on')) {
+            const oldStar = avatar.querySelector(':scope > .gh-filter-star-btn');
+            if (oldStar) oldStar.remove();
+            avatar.classList.remove('gh-filter-star-host');
+            el.classList.remove('gh-filter-item-focused');
+            continue;
+          }
+          const titleEl = el.querySelector('.item_option_title');
+          const title = titleEl ? (titleEl.textContent || '').trim().toLowerCase() : '';
+          const cat = title ? byName.get(title) || null : null;
+          if (!cat) {
+            const oldStar = avatar.querySelector(':scope > .gh-filter-star-btn');
+            if (oldStar) oldStar.remove();
+            avatar.classList.remove('gh-filter-star-host');
+            el.classList.remove('gh-filter-item-focused');
+            continue;
+          }
+          mountProviderFocusStar(avatar, cat.key, { useSpan: false, compact: true }, mapId);
+          el.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+        }
+      }
+
+      syncFocusClearBadge(false);
+    } catch (e) {
+    } finally {
+      isSyncingFocusStars = false;
+    }
+  }
+
   function pushNearbyPins(ctx, opts = {}) {
     if (!ctx || !activeAdapter.isAlive(ctx)) return false;
     const mapId = activeAdapter.getCurrentMapId(ctx);
@@ -2969,6 +3598,7 @@
     const sig = activeAdapter.getFilterSignature(ctx);
     const filterChanged = Boolean(opts.filterChanged) || (lastFilterSig !== '' && sig !== lastFilterSig);
     lastFilterSig = sig;
+    renderFocusStars(ctx, mapId);
 
     let refLat = lastCanonicalPos && lastCanonicalPos.map_id === mapId ? lastCanonicalPos.lat : null;
     let refLng = lastCanonicalPos && lastCanonicalPos.map_id === mapId ? lastCanonicalPos.lng : null;
@@ -2989,13 +3619,58 @@
     lastNearbyPos = { lat: refLat, lng: refLng };
 
     const allVisible = activeAdapter.collectVisiblePins(ctx, tf);
-    const uncollected = allVisible.filter((p) => !p.marked);
     const radius = 260;
-    const nearby = uncollected
-      .map((p) => ({ ...p, distance: Math.hypot(p.lat - refLat, p.lng - refLng) }))
-      .filter((p) => p.distance <= radius)
-      .sort((a, b) => a.distance - b.distance)
-      .slice(0, 40);
+    const inRoute = Boolean(activeWebRoute && activeWebRoute.active);
+    const hasFocus = !inRoute && activeFocusKeys.size > 0;
+    let nearby = [];
+    let coverageRadius = radius;
+    if (hasFocus) {
+      // Anti-starvation split: 20 nearest focused pins (r=1500) + 20 nearest secondary pins (r=260).
+      const focused = [];
+      const secondary = [];
+      for (let i = 0; i < allVisible.length; i++) {
+        const p = allVisible[i];
+        if (p.marked) continue;
+        const dLat = p.lat - refLat;
+        const dLng = p.lng - refLng;
+        const isFoc = pinMatchesFocusSet(p, activeFocusKeys);
+        const maxR = isFoc ? 1500 : radius;
+        if (Math.abs(dLat) > maxR || Math.abs(dLng) > maxR) continue;
+        const d2 = dLat * dLat + dLng * dLng;
+        if (d2 > maxR * maxR) continue;
+        const entry = { ...p, distance: Math.sqrt(d2) };
+        if (isFoc) focused.push(entry);
+        else secondary.push(entry);
+      }
+      focused.sort((a, b) => a.distance - b.distance);
+      secondary.sort((a, b) => a.distance - b.distance);
+      if (focused.length > 20) focused.length = 20;
+      if (secondary.length > 20) secondary.length = 20;
+      if (secondary.length >= 20 && Number.isFinite(secondary[secondary.length - 1].distance)) {
+        coverageRadius = Math.min(radius, secondary[secondary.length - 1].distance);
+      }
+      nearby = focused.concat(secondary);
+    } else {
+      const r2 = radius * radius;
+      for (let i = 0; i < allVisible.length; i++) {
+        const p = allVisible[i];
+        if (p.marked) continue;
+        const dLat = p.lat - refLat;
+        const dLng = p.lng - refLng;
+        if (Math.abs(dLat) > radius || Math.abs(dLng) > radius) continue;
+        const d2 = dLat * dLat + dLng * dLng;
+        if (d2 <= r2) {
+          nearby.push({ ...p, distance: Math.sqrt(d2) });
+        }
+      }
+      nearby.sort((a, b) => a.distance - b.distance);
+      if (nearby.length > 40) {
+        nearby.length = 40;
+        if (Number.isFinite(nearby[nearby.length - 1].distance)) {
+          coverageRadius = Math.min(radius, nearby[nearby.length - 1].distance);
+        }
+      }
+    }
 
     const userInitiated = Boolean(opts.userInitiated);
     extRequest('/nearby_pins', {
@@ -3007,10 +3682,11 @@
         tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
         user_initiated: userInitiated,
         filter_changed: filterChanged,
+        focus_keys: inRoute ? [] : Array.from(activeFocusKeys),
         lat: refLat,
         lng: refLng,
         map_id: mapId,
-        coverage_radius: radius,
+        coverage_radius: Number(coverageRadius.toFixed(2)),
         pins: nearby
       }
     }).then((resp) => {
@@ -3059,16 +3735,28 @@
     const limited = hasRef
       ? selectLanPinsForSnapshot(visiblePins, refLat, refLng, MAX_LAN_PINS)
       : visiblePins.slice(0, MAX_LAN_PINS);
+    let markedCount = 0;
+    for (let i = 0; i < limited.length; i++) {
+      if (limited[i].marked) markedCount += 1;
+    }
+    const firstId = limited.length > 0 ? limited[0].id : '';
+    const lastId = limited.length > 0 ? limited[limited.length - 1].id : '';
+    const fp = `${activeAdapter.id}:${mapId}:${filterSig}:${limited.length}:${markedCount}:${firstId}:${lastId}`;
+    if (!force && fp === lastLanPinsFp) {
+      lastLanPinsTs = now;
+      if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
+      return;
+    }
     const names = [];
     const nameIdx = new Map();
     const iconUrls = [];
     const iconIdxMap = new Map();
     const catMap = new Map();
+    const catIdxList = new Map();
+    const catOrder = [];
     const packed = [];
-    let markedCount = 0;
 
     for (const p of limited) {
-      if (p.marked) markedCount += 1;
       const nm = p.name || p.id;
       let ni = nameIdx.get(nm);
       if (ni === undefined) {
@@ -3090,10 +3778,14 @@
       }
       const lid = Number.isFinite(p.label_id) ? p.label_id : 0;
       const catKey = lid !== 0 ? String(lid) : `0:${p.category || nm}`;
-      if (!catMap.has(catKey)) {
+      let ci = catIdxList.get(catKey);
+      if (ci === undefined) {
         const catObj = { id: lid, name: p.category || nm, count: 0 };
         if (cleanIconUrl) catObj.icon_url = cleanIconUrl;
+        ci = catOrder.length;
+        catOrder.push(catObj);
         catMap.set(catKey, catObj);
+        catIdxList.set(catKey, ci);
       } else if (cleanIconUrl && !catMap.get(catKey).icon_url) {
         catMap.get(catKey).icon_url = cleanIconUrl;
       }
@@ -3115,16 +3807,9 @@
         isUg,
         iconSign,
         zLevel,
-        ii
+        ii,
+        ci
       ]);
-    }
-    const firstId = packed.length > 0 ? packed[0][0] : '';
-    const lastId = packed.length > 0 ? packed[packed.length - 1][0] : '';
-    const fp = `${activeAdapter.id}:${mapId}:${filterSig}:${packed.length}:${markedCount}:${firstId}:${lastId}`;
-    if (!force && fp === lastLanPinsFp) {
-      lastLanPinsTs = now;
-      if (hasRef) lastLanPinsPos = { mapId, lat: refLat, lng: refLng };
-      return;
     }
     lastLanPinsFp = fp;
     lastLanPinsTs = now;
@@ -3141,7 +3826,7 @@
         map_id: mapId,
         names,
         icon_urls: iconUrls,
-        categories: Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id),
+        categories: catOrder,
         pins: packed
       }
     }).catch(() => {});
@@ -4034,7 +4719,38 @@
         ? tr('page.route.drawer_disabled_tag', null, 'Off')
         : (isDone ? `${sDone}/${sTotal} ✓` : `${sDone}/${sTotal}`);
 
-      row.append(chk, dot, badge, nameEl, progEl);
+      const completedAt = Number((sec && sec.last_completed_at_ms) || 0);
+      let ageEl = null;
+      if (completedAt > 0 && Number.isFinite(completedAt)) {
+        const ageMs = Math.max(0, Date.now() - completedAt);
+        const label = ageMs < 3600000
+          ? tr('page.route.age_min', { n: Math.max(1, Math.floor(ageMs / 60000)) }, '{n}m')
+          : (ageMs < 72 * 3600000
+            ? tr('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) }, '{n}h')
+            : tr('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }, '{n}d'));
+        ageEl = document.createElement('span');
+        const respawnHrs = Number(routeStatus.respawn_hours) > 0
+          ? Number(routeStatus.respawn_hours)
+          : (/artifact|investigation|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/i.test(String(routeStatus.title || '')) ? 12
+            : (/mora|elite|monster|quái|锄地|精英|摩拉|モラ|мора/i.test(String(routeStatus.title || '')) ? 24
+              : (/mineral|crystal|ore|quặng|khoáng|矿|水晶|鉱石|руда/i.test(String(routeStatus.title || '')) ? 72 : 48)));
+        ageEl.className = 'gh-drawer-age'
+          + (routeStatus.is_repeatable_farm && ageMs >= respawnHrs * 3600000 ? ' is-respawned' : '');
+        ageEl.textContent = label;
+        try {
+          ageEl.title = tr(
+            'page.route.last_completed_title',
+            { time: new Date(completedAt).toLocaleString() },
+            'Last completed: {time}'
+          );
+        } catch (_) {
+          ageEl.title = label;
+        }
+      }
+
+      row.append(chk, dot, badge, nameEl);
+      if (ageEl) row.append(ageEl);
+      row.append(progEl);
       if (sDone > 0) {
         const secResetBtn = document.createElement('button');
         secResetBtn.type = 'button';
@@ -5048,12 +5764,16 @@
       const now = Date.now();
       const canSwitch = !document.hidden && (isManualSync || isActiveOwnerTab) && (now - lastMapSwitchTs > 6000);
       if (canSwitch) {
+        pendingVisibleMapSwitch = null;
         lastMapSwitchTs = now;
         activeAdapter.switchMap(ctx, targetMapId);
         syncRouteOverlayForMapChange(ctx);
+      } else if (document.hidden && (isManualSync || isActiveOwnerTab)) {
+        pendingVisibleMapSwitch = { mapId: targetMapId, isManual: Boolean(isManualSync) };
       }
       return;
     }
+    pendingVisibleMapSwitch = null;
 
     ensureCalibrated(ctx);
     const tf = CT.getTransform(activeAdapter.id, targetMapId);
@@ -5063,20 +5783,22 @@
 
     const heading = Number.isFinite(Number(data.heading)) ? Number(data.heading) : null;
     const camHeading = Number.isFinite(Number(data.camera_heading)) ? Number(data.camera_heading) : null;
-    updatePlayerMarker(ctx, ll, heading, camHeading);
-    if (activeNavTarget) {
-      syncTargetReticleOverlay(ctx);
-    }
-
+    const bigJump = Boolean(lastCanonicalPos && lastCanonicalPos.map_id === targetMapId && Math.hypot(lat - lastCanonicalPos.lat, lng - lastCanonicalPos.lng) > 250);
     if (typeof data.is_underground === 'boolean' && typeof activeAdapter.syncUnderground === 'function') {
       const fwdPt = CT.forward(tf, lng, lat);
       activeAdapter.syncUnderground(ctx, data.is_underground, {
-        providerPoint: fwdPt ? { x: fwdPt[0], y: fwdPt[1] } : null
+        providerPoint: fwdPt ? { x: fwdPt[0], y: fwdPt[1] } : null,
+        floorId: data.floor_id !== undefined ? data.floor_id : null,
+        groupId: data.group_id !== undefined ? data.group_id : null,
+        floorName: typeof data.floor_name === 'string' ? data.floor_name : ''
       });
     }
 
     if (isManualSync) {
       autoPanPinned = true;
+      smoothAnim.wantPan = false;
+      smoothAnim.panLat = ll[0];
+      smoothAnim.panLng = ll[1];
       ensureRecenterBtn();
       if (keepZoom) {
         ctx.map.panTo(ll, { animate: true, duration: 0.22 });
@@ -5090,7 +5812,34 @@
         ctx.map.setView(ll, targetZoom, { animate: true, duration: 0.25 });
       }
     } else if (autoPanPinned) {
-      ctx.map.panTo(ll, { animate: false });
+      if (document.hidden) {
+        // Background Tab Idle: skip tile pans/redraws while tab is hidden.
+        smoothAnim.wantPan = false;
+        cancelSmoothAnim();
+        pendingVisiblePanLl = ll;
+      } else if (bigJump) {
+        smoothAnim.wantPan = false;
+        smoothAnim.panLat = ll[0];
+        smoothAnim.panLng = ll[1];
+        pendingVisiblePanLl = null;
+        ctx.map.panTo(ll, { animate: false });
+      } else {
+        const curC = typeof ctx.map.getCenter === 'function' ? ctx.map.getCenter() : null;
+        pendingVisiblePanLl = null;
+        smoothAnim.ctx = ctx;
+        smoothAnim.wantPan = true;
+        if (smoothAnim.panLat === null || smoothAnim.panLng === null) {
+          smoothAnim.panLat = curC ? curC.lat : ll[0];
+          smoothAnim.panLng = curC ? curC.lng : ll[1];
+        }
+      }
+    } else {
+      smoothAnim.wantPan = false;
+    }
+
+    updatePlayerMarker(ctx, ll, heading, camHeading, { animate: !isManualSync && !bigJump });
+    if (activeNavTarget) {
+      syncTargetReticleOverlay(ctx);
     }
 
     pushNearbyPins(ctx, { force: isManualSync, userInitiated: isManualSync });
@@ -5574,7 +6323,7 @@
   }
 
   function onWindowMessage(e) {
-    if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') return;
+    if (e.source !== window || e.origin !== window.location.origin || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') return;
     if (e.data.kind === 'API_RESPONSE' && e.data.reqId) {
       const entry = pendingExtRequests.get(e.data.reqId);
       if (entry) {
@@ -5630,6 +6379,42 @@
     const nowVisible = !document.hidden;
     const focused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false;
     reportTabVisibility(nowVisible && focused, false);
+    if (!nowVisible) {
+      cancelSmoothAnim();
+      return;
+    }
+    const ctx = getLiveContext();
+    if (ctx && pendingVisibleMapSwitch) {
+      const deferred = pendingVisibleMapSwitch;
+      pendingVisibleMapSwitch = null;
+      const now = Date.now();
+      if (
+        engineActive &&
+        (deferred.isManual || autoSyncEnabled) &&
+        !routeInspecting &&
+        (deferred.isManual || isActiveOwnerTab || focused) &&
+        activeAdapter.getCurrentMapId(ctx) !== deferred.mapId &&
+        (now - lastMapSwitchTs > 6000)
+      ) {
+        lastMapSwitchTs = now;
+        activeAdapter.switchMap(ctx, deferred.mapId);
+        syncRouteOverlayForMapChange(ctx);
+        return;
+      }
+    }
+    if (pendingVisiblePanLl && autoPanPinned && !routeInspecting) {
+      const llSnap = pendingVisiblePanLl;
+      pendingVisiblePanLl = null;
+      smoothAnim.panLat = llSnap[0];
+      smoothAnim.panLng = llSnap[1];
+      if (ctx && ctx.map && typeof ctx.map.panTo === 'function') {
+        ctx.map.panTo(llSnap, { animate: false });
+      }
+    }
+    if (ctx && lastHiddenHeadingState) {
+      const hs = lastHiddenHeadingState;
+      updatePlayerMarker(ctx, hs.ll, hs.heading, hs.cameraHeading, { animate: false });
+    }
   };
   const onFocus = () => {
     reportTabVisibility(true, false);
@@ -5644,7 +6429,10 @@
     const ctx = getLiveContext();
     if (ctx) syncRouteOverlayForMapChange(ctx);
   };
-  const onClick = () => {
+  const onClick = (ev) => {
+    if (ev && ev.target && ev.target.closest && ev.target.closest('.gh-filter-star-btn, #gh-focus-clear-btn')) {
+      return;
+    }
     setTimeout(() => {
       syncPopupNavigateButton();
       const ctx = getLiveContext();
@@ -5663,7 +6451,66 @@
   window.addEventListener('popstate', onRouteNavChange);
   document.addEventListener('click', onClick, true);
 
-  const popupObserver = new MutationObserver(() => syncPopupNavigateButton());
+  let popupSyncTimer = null;
+  function isIgnoredPopupElement(el) {
+    if (!el || el.nodeType !== 1) return true;
+    const id = typeof el.id === 'string' ? el.id : '';
+    if (
+      id === 'gh-popup-navigate-btn' ||
+      id === 'gh-mini-toast' ||
+      id === 'gh-player-marker-dom' ||
+      id === 'gh-target-reticle-dom' ||
+      id === 'gh-tsp-route-svg' ||
+      id === 'gh-focus-clear-btn'
+    ) {
+      return true;
+    }
+    if (typeof el.matches === 'function' && el.matches(
+      '.gh-player-marker-wrap, .gh-player-leaflet-icon, .gh-target-reticle-wrap, .gh-target-reticle-leaflet-icon, .gh-filter-star-btn, .leaflet-tile, .leaflet-tile-pane, .leaflet-map-pane, .leaflet-proxy'
+    )) {
+      return true;
+    }
+    if (typeof el.closest === 'function' && el.closest(
+      '#gh-player-marker-dom, .gh-player-marker-wrap, .gh-player-leaflet-icon, #gh-target-reticle-dom, .gh-target-reticle-wrap, #gh-tsp-route-svg, #gh-focus-clear-btn, .gh-filter-star-btn, .leaflet-tile, .leaflet-tile-pane'
+    )) {
+      return true;
+    }
+    return false;
+  }
+  function isPopupRelevantMutation(mutations) {
+    if (!Array.isArray(mutations)) return true;
+    for (let i = 0; i < mutations.length; i++) {
+      const m = mutations[i];
+      if (!m) continue;
+      if (m.type === 'attributes') {
+        if (m.attributeName === 'data-marker-id') return true;
+        if (!isIgnoredPopupElement(m.target)) return true;
+        continue;
+      }
+      if (m.type === 'childList') {
+        const lists = [m.addedNodes, m.removedNodes];
+        for (let l = 0; l < lists.length; l++) {
+          const nodes = lists[l];
+          if (!nodes) continue;
+          for (let j = 0; j < nodes.length; j++) {
+            const node = nodes[j];
+            if (node && node.nodeType === 1 && !isIgnoredPopupElement(node)) {
+              return true;
+            }
+          }
+        }
+      }
+    }
+    return false;
+  }
+  const popupObserver = new MutationObserver((mutations) => {
+    if (!isPopupRelevantMutation(mutations)) return;
+    if (popupSyncTimer) clearTimeout(popupSyncTimer);
+    popupSyncTimer = setTimeout(() => {
+      popupSyncTimer = null;
+      syncPopupNavigateButton();
+    }, 25);
+  });
   if (document.body) {
     popupObserver.observe(document.body, {
       childList: true,
@@ -5873,6 +6720,10 @@
   window.__gh_provider_teardown = () => {
     clearInterval(visTimer);
     clearInterval(stateTimer);
+    if (popupSyncTimer) {
+      clearTimeout(popupSyncTimer);
+      popupSyncTimer = null;
+    }
     popupObserver.disconnect();
     window.removeEventListener('message', onWindowMessage);
     document.removeEventListener('visibilitychange', onVis);
@@ -5897,6 +6748,18 @@
     manualLocBannerEl = null;
     if (manualLocCtxEl && manualLocCtxEl.parentNode) manualLocCtxEl.parentNode.removeChild(manualLocCtxEl);
     manualLocCtxEl = null;
+    if (focusSidebarObserver) {
+      focusSidebarObserver.disconnect();
+      focusSidebarObserver = null;
+      focusSidebarObservedEl = null;
+    }
+    if (focusSidebarObserverTimer) {
+      clearTimeout(focusSidebarObserverTimer);
+      focusSidebarObserverTimer = null;
+    }
+    clearInjectedFocusStars();
+    const focusClearEl = document.getElementById('gh-focus-clear-btn');
+    if (focusClearEl && focusClearEl.parentNode) focusClearEl.parentNode.removeChild(focusClearEl);
     try {
       if (document.body) {
         document.body.classList.remove('gh-manual-pick-active');

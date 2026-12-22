@@ -12,6 +12,7 @@ use crate::{HudError, HudResult};
 use cosmic_text::{Ellipsize, Wrap};
 use gh_core::frame::RectI32;
 use gh_win32::capture::WindowFinder;
+use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 use tiny_skia::{
@@ -46,6 +47,14 @@ impl ToastKind {
             "warning" => Self::Warning,
             "error" => Self::Error,
             _ => Self::Info,
+        }
+    }
+
+    pub const fn priority(self) -> u8 {
+        match self {
+            Self::Error => 3,
+            Self::Warning => 2,
+            Self::Success | Self::Info => 1,
         }
     }
 
@@ -136,11 +145,13 @@ impl ToastTimeline {
     }
 }
 
-/// Latest-wins single-slot toast queue and timeline state machine.
+/// Priority-aware single-slot toast queue and timeline state machine.
+/// Higher or equal priority replaces the active toast immediately; lower priority queues behind it.
 #[derive(Debug, Default)]
 pub struct ToastStateMachine {
     seq: u64,
     active: Option<(ToastRequest, ToastTimeline)>,
+    queued: Option<(ToastRequest, ToastTimeline)>,
 }
 
 impl ToastStateMachine {
@@ -148,7 +159,8 @@ impl ToastStateMachine {
         Self::default()
     }
 
-    /// Replaces any currently active/pending toast (latest-wins) and returns the new sequence ID.
+    /// Pushes a toast: higher/equal priority replaces active immediately; strictly lower priority
+    /// waits in the 1-slot queue until the active toast finishes fading out.
     pub fn push(
         &mut self,
         title: impl Into<String>,
@@ -167,8 +179,26 @@ impl ToastStateMachine {
             anchor_rect,
         };
         let timeline = ToastTimeline::new(duration_ms);
+        if let Some((cur, _)) = self.active.as_ref()
+            && cur.kind.priority() > kind.priority()
+        {
+            self.queued = Some((req, timeline));
+            return self.seq;
+        }
         self.active = Some((req, timeline));
+        self.queued = None;
         self.seq
+    }
+
+    /// Promotes the queued lower-priority toast into `active` once the current toast finishes.
+    pub fn promote_queued(&mut self) -> Option<&ToastRequest> {
+        let next = self.queued.take()?;
+        self.active = Some(next);
+        self.active_request()
+    }
+
+    pub fn queued_request(&self) -> Option<&ToastRequest> {
+        self.queued.as_ref().map(|(req, _)| req)
     }
 
     pub const fn seq(&self) -> u64 {
@@ -191,6 +221,7 @@ impl ToastStateMachine {
 
     pub fn clear(&mut self) {
         self.active = None;
+        self.queued = None;
     }
 }
 
@@ -200,7 +231,7 @@ pub fn compute_toast_scale(anchor_rect: Option<RectI32>, screen_h: i32) -> f32 {
         Some(r) if r.width > 200 && r.height > 200 => r.height,
         _ => screen_h.max(1),
     };
-    (anchor_h as f32 / 1080.0).clamp(0.9, 1.6)
+    crate::layered::compute_dpi_scale(anchor_h, 1080.0, 0.9, 1.6)
 }
 
 /// Places the toast top-center inside the anchor window (or primary screen),
@@ -218,6 +249,30 @@ pub fn compute_toast_position(
     };
     let x = left + (width - toast_w) / 2;
     let y = top + ((height as f64 * 0.032).round() as i32).max(22);
+    (x, y)
+}
+
+/// Places the toast top-center inside the anchor window (or primary screen),
+/// keeping at least `top_clearance_1080_px` (scaled to anchor height) clear of a TopCenter HUD.
+pub fn compute_toast_position_with_clearance(
+    toast_w: i32,
+    toast_h: i32,
+    anchor_rect: Option<RectI32>,
+    screen_dims: (i32, i32),
+    top_clearance_1080_px: i32,
+) -> (i32, i32) {
+    let (x, base_y) = compute_toast_position(toast_w, toast_h, anchor_rect, screen_dims);
+    if top_clearance_1080_px <= 0 {
+        return (x, base_y);
+    }
+    let (_, top, _, height) = match anchor_rect {
+        Some(r) if r.width > 200 && r.height > 200 => (r.x, r.y, r.width, r.height),
+        _ => (0, 0, screen_dims.0.max(1), screen_dims.1.max(1)),
+    };
+    let scaled = ((top_clearance_1080_px as f32) * (height as f32 / 1080.0).clamp(0.75, 2.25))
+        .round() as i32;
+    let max_y = (top + height - toast_h - 8).max(top);
+    let y = base_y.max(top + scaled).min(max_y);
     (x, y)
 }
 
@@ -525,6 +580,7 @@ pub(crate) fn build_rounded_rect_path(
 
 struct ToastHandler {
     pending: Arc<Mutex<ToastStateMachine>>,
+    top_clearance_1080_px: Arc<AtomicI32>,
     fonts: HudFonts,
     active_timeline: Option<ToastTimeline>,
     show_start: Option<Instant>,
@@ -558,7 +614,9 @@ impl ToastHandler {
 
         let tw = pm.width() as i32;
         let th = pm.height() as i32;
-        let (x, y) = compute_toast_position(tw, th, req.anchor_rect, screen_dims);
+        let clearance = self.top_clearance_1080_px.load(Ordering::Acquire);
+        let (x, y) =
+            compute_toast_position_with_clearance(tw, th, req.anchor_rect, screen_dims, clearance);
         if ctx
             .present_premultiplied_rgba(x, y, tw, th, pm.data(), 255, false)
             .is_err()
@@ -608,9 +666,19 @@ impl LayeredHandler for ToastHandler {
                 }
                 None => {
                     ctx.kill_timer(TIMER_FADE);
-                    ctx.hide();
-                    self.active_timeline = None;
-                    self.show_start = None;
+                    let has_queued = self
+                        .pending
+                        .lock()
+                        .expect("toast state lock poisoned")
+                        .promote_queued()
+                        .is_some();
+                    if has_queued {
+                        self.handle_show(ctx);
+                    } else {
+                        ctx.hide();
+                        self.active_timeline = None;
+                        self.show_start = None;
+                    }
                 }
             }
         }
@@ -626,6 +694,7 @@ impl LayeredHandler for ToastHandler {
 pub struct HudToastOverlay {
     host: LayeredWindowHost,
     pending: Arc<Mutex<ToastStateMachine>>,
+    top_clearance_1080_px: Arc<AtomicI32>,
 }
 
 impl HudToastOverlay {
@@ -639,15 +708,25 @@ impl HudToastOverlay {
             window_title: "GenshinHelperHUD",
             thread_name: "GH_HudToast",
             screen_offset: offset,
-            enable_wda: false,
+            enable_wda: true,
             initial_capture_visible: false,
-            wda_refresh_ms: 0,
+            wda_refresh_ms: 1500,
             ..LayeredWindowConfig::default()
         });
         Self {
             host,
             pending: Arc::new(Mutex::new(ToastStateMachine::new())),
+            top_clearance_1080_px: Arc::new(AtomicI32::new(0)),
         }
+    }
+
+    pub fn set_capture_visible(&self, visible: bool) -> bool {
+        self.host.set_capture_visible(visible)
+    }
+
+    pub fn set_top_clearance_y(&self, clearance_1080_px: i32) {
+        self.top_clearance_1080_px
+            .store(clearance_1080_px.max(0), Ordering::Release);
     }
 
     pub fn show_toast(
@@ -659,8 +738,10 @@ impl HudToastOverlay {
         anchor_rect: Option<RectI32>,
     ) -> bool {
         let pending_clone = Arc::clone(&self.pending);
+        let clearance_clone = Arc::clone(&self.top_clearance_1080_px);
         let Some(_hwnd) = self.host.ensure_started(move || ToastHandler {
             pending: pending_clone,
+            top_clearance_1080_px: clearance_clone,
             fonts: HudFonts::new(),
             active_timeline: None,
             show_start: None,
@@ -837,6 +918,20 @@ mod tests {
         assert_eq!(s2, 2);
         assert_eq!(sm.active_request().expect("active").title, "Second");
         assert_eq!(sm.active_timeline().expect("tl").total_ms, 800);
+
+        // Lower-priority Info queues behind active Warning instead of replacing it.
+        let s3 = sm.push("QueuedInfo", "Sub3", ToastKind::Info, 900, None);
+        assert_eq!(s3, 3);
+        assert_eq!(sm.active_request().expect("active stays warning").title, "Second");
+        assert_eq!(sm.queued_request().expect("queued").title, "QueuedInfo");
+        let promoted = sm.promote_queued().expect("promoted");
+        assert_eq!(promoted.title, "QueuedInfo");
+        assert!(sm.queued_request().is_none());
+
+        // Error overrides active Warning immediately.
+        let _ = sm.push("Warn", "", ToastKind::Warning, 1000, None);
+        let _ = sm.push("Err", "", ToastKind::Error, 1200, None);
+        assert_eq!(sm.active_request().expect("err active").title, "Err");
     }
 
     #[test]
@@ -876,5 +971,44 @@ mod tests {
         assert_eq!(overlay.raw_hwnd(), None);
         assert!(!overlay.is_visible());
         assert!(!overlay.is_thread_spawned());
+    }
+
+    #[test]
+    fn toast_position_with_clearance_avoids_top_center_hud() {
+        let anchor_1080 = RectI32 {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let (x_base, y_base) = compute_toast_position(280, 56, Some(anchor_1080), (1920, 1080));
+        let (x_clr, y_clr) =
+            compute_toast_position_with_clearance(280, 56, Some(anchor_1080), (1920, 1080), 108);
+        assert_eq!(x_clr, x_base);
+        assert!(y_base < 100);
+        assert_eq!(y_clr, 108);
+
+        let anchor_4k = RectI32 {
+            x: 0,
+            y: 0,
+            width: 3840,
+            height: 2160,
+        };
+        let (_, y_4k) =
+            compute_toast_position_with_clearance(560, 112, Some(anchor_4k), (3840, 2160), 108);
+        assert_eq!(y_4k, 216);
+
+        let (_, y_none) =
+            compute_toast_position_with_clearance(280, 56, Some(anchor_1080), (1920, 1080), 0);
+        assert_eq!(y_none, y_base);
+    }
+
+    #[test]
+    fn toast_capture_visible_toggles_wda_offscreen() {
+        let overlay = HudToastOverlay::with_screen_offset(crate::layered::OFFSCREEN_TEST_OFFSET);
+        assert!(overlay.show_toast("Privacy", "Check", ToastKind::Info, 800, None));
+        assert!(overlay.set_capture_visible(true));
+        assert!(overlay.set_capture_visible(false));
+        overlay.close();
     }
 }

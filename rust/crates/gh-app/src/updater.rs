@@ -15,6 +15,7 @@
 //!   immediately before invoking `ShellExecuteW` (TOCTOU defense).
 
 use crate::state::AppState;
+use gh_core::assets::{EnsureDataOptions, REQUIRED_ASSETS, ensure_data_ready, verify_data_dir};
 use gh_core::atomic_io::{
     create_dir_all_no_reparse, ensure_no_reparse_in_path, is_reparse_or_symlink,
     open_file_no_follow_locked_read, open_file_no_follow_read, write_json_atomic,
@@ -23,6 +24,7 @@ use gh_core::config::VALID_APP_UPDATE_MODES;
 use gh_core::i18n::{get_language, t};
 use gh_core::paths::RuntimeMode;
 use gh_core::sha256::sha256_reader;
+use gh_core::traits::MapVersionCheckResult;
 use gh_core::{APP_VERSION, CoreError, CoreResult};
 use gh_hud::toast::ToastKind;
 use gh_net::hoyolab_sync::{
@@ -39,8 +41,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::io::{Read, Seek};
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -515,6 +518,16 @@ impl AppUpdater {
         }
     }
 
+    pub fn try_begin_map_data_sync(&self, phase: &str) -> bool {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if matches!(g.map_data.phase.as_str(), "checking" | "updating") {
+            return false;
+        }
+        g.map_data.phase = phase.to_owned();
+        g.map_data.last_error = None;
+        true
+    }
+
     pub fn record_map_data_phase(&self, phase: &str, err: Option<String>) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.map_data.phase = phase.to_owned();
@@ -793,9 +806,14 @@ fn spawn_verified_installer_exe(
     let cwd = system32_dir();
     let args_list = build_inno_update_arg_list(lang, trigger);
     if gh_win32::game_settings::is_process_elevated() {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
         let mut child = Command::new(&verified.path)
             .args(args_list)
             .current_dir(&cwd)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("failed to launch elevated installer: {e}"))?;
         let _ = std::thread::Builder::new()
@@ -880,15 +898,21 @@ impl AppState {
     }
 
     fn sync_tray_update_indicator(&self) {
-        let (available_ver, ready) = {
+        let (available_ver, progress_pct, verifying, ready) = {
             let g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
             let ver = g
                 .latest_check
                 .as_ref()
                 .filter(|r| r.has_update)
                 .map(|r| r.latest_version.clone());
+            let pct = if g.phase == UpdatePhase::Downloading {
+                Some(compute_progress_pct(g.downloaded_bytes, g.total_bytes, g.phase))
+            } else {
+                None
+            };
+            let verifying = g.phase == UpdatePhase::Verifying;
             let ready = g.phase == UpdatePhase::ReadyToInstall && g.verified_installer.is_some();
-            (ver, ready)
+            (ver, pct, verifying, ready)
         };
         if let Some(tray) = self
             .tray
@@ -896,7 +920,7 @@ impl AppState {
             .unwrap_or_else(|e| e.into_inner())
             .clone()
         {
-            tray.set_update_status(available_ver.as_deref(), ready);
+            tray.set_update_progress(available_ver.as_deref(), progress_pct, verifying, ready);
         }
     }
 
@@ -1591,12 +1615,14 @@ impl AppState {
                     let mut last_emit = Instant::now()
                         .checked_sub(Duration::from_secs(1))
                         .unwrap_or_else(Instant::now);
+                    let mut last_tray_emit = last_emit;
                     let verified = client.download_verified_installer(
                         &installer,
                         &resolved_sha,
                         &updates_dir,
                         Some(Arc::clone(&cancel_flag)),
                         move |dl, tot| {
+                            let is_done = tot > 0 && dl >= tot;
                             {
                                 let mut g = st_prog
                                     .updater
@@ -1607,15 +1633,17 @@ impl AppState {
                                 if tot > 0 {
                                     g.total_bytes = tot;
                                 }
-                                if tot > 0 && dl >= tot {
+                                if is_done {
                                     g.phase = UpdatePhase::Verifying;
                                 }
                             }
-                            if last_emit.elapsed() >= Duration::from_millis(180)
-                                || (tot > 0 && dl >= tot)
-                            {
+                            if last_emit.elapsed() >= Duration::from_millis(180) || is_done {
                                 last_emit = Instant::now();
                                 st_prog.broadcast_app_update_state();
+                            }
+                            if last_tray_emit.elapsed() >= Duration::from_millis(500) || is_done {
+                                last_tray_emit = Instant::now();
+                                st_prog.sync_tray_update_indicator();
                             }
                         },
                     )?;
@@ -1898,17 +1926,7 @@ impl AppState {
 
     /// Triggers a manual HoYoLAB map dataset check + atomic download in background.
     pub fn start_manual_map_data_sync(self: &Arc<Self>) -> Value {
-        let already_busy = {
-            let mut g = self.updater.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if matches!(g.map_data.phase.as_str(), "checking" | "updating") {
-                true
-            } else {
-                g.map_data.phase = "checking".to_owned();
-                g.map_data.last_error = None;
-                false
-            }
-        };
-        if already_busy {
+        if !self.updater.try_begin_map_data_sync("checking") {
             let mode = self.current_app_update_mode();
             return self.updater.snapshot_json(&mode);
         }
@@ -1927,18 +1945,68 @@ impl AppState {
                 sync_cfg.auto_check_on_startup = true;
                 sync_cfg.auto_update_mode = "auto_download".to_owned();
 
+                let cache_ready = verify_data_dir(
+                    &st.paths.data_dir,
+                    &REQUIRED_ASSETS,
+                    true,
+                    "cache",
+                )
+                .ready;
+                if !cache_ready {
+                    let runner = HoyolabSyncClient::new();
+                    let ensure_opts = EnsureDataOptions {
+                        cache_dir: Some(&st.paths.data_dir),
+                        fallback_bundle_dir: st.paths.dev_data_dir.as_deref(),
+                        required_assets: &REQUIRED_ASSETS,
+                        auto_sync: true,
+                        sync_cfg: &sync_cfg,
+                    };
+                    match ensure_data_ready(&ensure_opts, Some(&runner)) {
+                        Ok(hydrated_dir) => {
+                            if let Err(err) = st.reload_tracking_stack_from_dir(hydrated_dir, false) {
+                                tracing::warn!("[MapDataSync] Reload after repair failed: {err}");
+                                st.updater
+                                    .record_map_data_phase("error", Some(err.to_string()));
+                                st.broadcast_app_update_state();
+                                return;
+                            }
+                            let outcome = StartupUpdateOutcome::Updated(MapVersionCheckResult {
+                                updated_maps: BTreeMap::new(),
+                                new_map_ids: st.maps_db().maps.keys().copied().collect(),
+                                teyvat_changed: true,
+                            });
+                            st.handle_map_data_update_outcome(&outcome, true);
+                        }
+                        Err(e) => {
+                            tracing::warn!("[MapDataSync] Manual repair sync failed: {e}");
+                            st.updater
+                                .record_map_data_phase("error", Some(e.to_string()));
+                            st.broadcast_app_update_state();
+                        }
+                    }
+                    return;
+                }
+
                 let mut local_vers: BTreeMap<i32, String> = BTreeMap::new();
-                for (&mid, meta) in &st.maps_db.maps {
+                let maps_db = st.maps_db();
+                for (&mid, meta) in &maps_db.maps {
                     if let Some(ref d2) = meta.detail_v2
                         && !d2.map_version.trim().is_empty()
                     {
                         local_vers.insert(mid, d2.map_version.clone());
                     }
                 }
+                drop(maps_db);
 
                 let runner = HoyolabSyncClient::new();
                 match check_and_apply_startup_update(&runner, &st.paths, &sync_cfg, &local_vers) {
                     Ok(outcome) => {
+                        if matches!(outcome, StartupUpdateOutcome::Updated(_))
+                            && let Err(err) =
+                                st.reload_tracking_stack_from_dir(st.paths.data_dir.clone(), false)
+                        {
+                            tracing::warn!("[MapDataSync] Reload after update failed: {err}");
+                        }
                         st.handle_map_data_update_outcome(&outcome, true);
                     }
                     Err(e) => {

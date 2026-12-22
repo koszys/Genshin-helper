@@ -187,6 +187,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         || (new_cfg.radar_opacity - old_cfg.radar_opacity).abs() > 1e-6;
     if radar_changed {
         state.apply_radar_enabled(new_cfg.radar_enabled);
+        state.refresh_tray_state();
         if new_cfg.radar_enabled
             && let Ok(guard) = state.radar_map.lock()
             && let Some(ref ctrl) = *guard
@@ -214,6 +215,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
         || new_cfg.nav_hud_guide_zoom_mode != old_cfg.nav_hud_guide_zoom_mode
         || new_cfg.mmap_overlay_mode != old_cfg.mmap_overlay_mode;
     if hud_changed {
+        state.refresh_tray_state();
         if new_cfg.nav_hud_custom_pos != old_cfg.nav_hud_custom_pos {
             state
                 .nav_hud
@@ -228,6 +230,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
             let vis = new_cfg.nav_hud_capture_visible;
             state.nav_hud.set_capture_visible(vis);
             state.hud_cheat_sheet.set_capture_visible(vis);
+            state.hud_toast.set_capture_visible(vis);
             if state.is_radar_active()
                 && let Ok(guard) = state.radar_map.lock()
                 && let Some(ref ctrl) = *guard
@@ -244,6 +247,7 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
                 .nav_hud
                 .set_guide_zoom_mode(&new_cfg.nav_hud_guide_zoom_mode);
         }
+        state.sync_toast_top_clearance();
         if !new_cfg.nav_hud_enabled {
             state.nav_hud.hide();
         }
@@ -273,6 +277,9 @@ pub fn apply_reloaded_config(state: &Arc<AppState>, mut new_cfg: AppConfig) -> V
     let next_gp = new_cfg.gamepad.clone();
 
     *state.config.write().expect("config lock poisoned") = new_cfg.clone();
+    state
+        .config_gen
+        .fetch_add(1, std::sync::atomic::Ordering::Release);
     state.server.update_config(new_cfg);
 
     if binding_mode_changed && !gp_changed {

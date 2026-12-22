@@ -11,7 +11,7 @@ use crate::ops::resize::resize_u8_hwc;
 use crate::ops::{Interpolation, Point2i};
 use gh_core::frame::FrameView;
 use gh_core::ui_layout::{inv_map_scale_1440, ui_scale_1440, ultrawide_hud_inset_x_px};
-use ndarray::{Array2, Array3, ArrayView2, ArrayView3, s};
+use ndarray::{Array2, Array3, ArrayView3, Axis, s};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -57,6 +57,16 @@ pub const MAP7_SCALE_SLOPE_1440P: f64 = 0.9635;
 pub const MAP7_SCALE_MIN_1440P: f64 = 0.25;
 pub const MAP7_SCALE_MAX_1440P: f64 = 1.35;
 
+/// Map 37 (Temple of Space / Thần Điện Không Gian) linear scale law @2560x1440
+/// (`s_37(t) = MID - SLOPE * (t - 0.50)`).
+/// Anchored to measured real 1080p capture `01_game.png` (t=0.2578125 -> 0.9866 @1440p,
+/// 4-waypoint OLS RMSE 1.30 w & full-res Sobel ZNCC 0.5421) and Genshin's universal max
+/// zoom-in `SCALE_T1_1440P` (0.3186 @ t=1.0, matching Map 2 and Map 7).
+pub const MAP37_SCALE_MID_1440P: f64 = 0.7686;
+pub const MAP37_SCALE_SLOPE_1440P: f64 = 0.9000;
+pub const MAP37_SCALE_MIN_1440P: f64 = 0.22;
+pub const MAP37_SCALE_MAX_1440P: f64 = 1.30;
+
 const ZOOM_THUMB_TEMPLATE_PNG: &[u8] = include_bytes!("../../../../assets/zoom_thumb_template.png");
 
 /// Per-map scale multipliers relative to Map 2 (Teyvat) at the same zoom slider ratio `t`
@@ -69,7 +79,7 @@ pub const fn map_scale_multiplier(map_id: i32) -> f64 {
         34 => 0.713,
         9 => 0.762,
         7 => 0.715,
-        37 => 0.713,
+        37 => 0.685,
         _ => 0.75,
     }
 }
@@ -92,12 +102,24 @@ pub struct ZoomSliderResult {
 
 type PreparedFftCache = Arc<Mutex<HashMap<(usize, usize), Arc<PreparedTemplateFft>>>>;
 
+#[derive(Debug, Clone, Copy)]
+struct MaskedDiamondTap {
+    y: u16,
+    x: u16,
+    vb: [f64; 3],
+    db: [f64; 3],
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct CachedDiamondTpl {
-    pub tpl_bgr: Array3<u8>,
-    pub mask: Array2<u8>,
+    pub tpl_h: usize,
+    pub tpl_w: usize,
     pub tpl_gray: Array2<u8>,
     fft_cache: PreparedFftCache,
+    masked_taps: Vec<MaskedDiamondTap>,
+    n_f: f64,
+    nb: f64,
+    nbc: f64,
 }
 
 impl CachedDiamondTpl {
@@ -110,9 +132,73 @@ impl CachedDiamondTpl {
         }
         let prep = prepare_ccoeff_template_fft_u8(self.tpl_gray.view(), ih, iw).ok()?;
         if let Ok(mut guard) = self.fft_cache.lock() {
+            if guard.len() >= 16 {
+                guard.clear();
+            }
             guard.insert(key, Arc::clone(&prep));
         }
         Some(prep)
+    }
+
+    /// Evaluates masked BGR `TM_CCORR_NORMED` and `TM_CCOEFF_NORMED` in a single pass
+    /// directly on `roi` at `(py0, px0)` using precomputed masked template moments.
+    pub(crate) fn eval_masked_bgr_ccorr_and_ccoeff(
+        &self,
+        roi: ArrayView3<'_, u8>,
+        py0: usize,
+        px0: usize,
+    ) -> (f64, f64) {
+        let (h, w) = (self.tpl_h, self.tpl_w);
+        let (rh, rw, c) = roi.dim();
+        if c < 3 || py0 + h > rh || px0 + w > rw || self.masked_taps.is_empty() {
+            return (0.0, 0.0);
+        }
+        let mut sum_a = 0.0f64;
+        let mut sum_aa = 0.0f64;
+        let mut sum_ab = 0.0f64;
+        let mut ab_c = 0.0f64;
+
+        let mut cur_y = usize::MAX;
+        let mut row_slice: Option<&[u8]> = None;
+        let mut cur_row_view = None;
+
+        for tap in &self.masked_taps {
+            let y = py0 + tap.y as usize;
+            let x = px0 + tap.x as usize;
+            if y != cur_y {
+                cur_y = y;
+                let rv = roi.index_axis(Axis(0), y);
+                row_slice = rv.to_slice();
+                cur_row_view = Some(rv);
+            }
+            let (a0, a1, a2) = if let Some(rs) = row_slice {
+                let off = x * c;
+                (rs[off] as f64, rs[off + 1] as f64, rs[off + 2] as f64)
+            } else {
+                let rv = cur_row_view.expect("row view initialized");
+                (rv[[x, 0]] as f64, rv[[x, 1]] as f64, rv[[x, 2]] as f64)
+            };
+            sum_a += a0 + a1 + a2;
+            sum_aa += a0 * a0 + a1 * a1 + a2 * a2;
+            sum_ab += a0 * tap.vb[0] + a1 * tap.vb[1] + a2 * tap.vb[2];
+            ab_c += a0 * tap.db[0] + a1 * tap.db[1] + a2 * tap.db[2];
+        }
+
+        let na = sum_aa.sqrt();
+        let ccorr = if na > 1e-3 && self.nb > 1e-3 {
+            sum_ab / (na * self.nb)
+        } else {
+            0.0
+        };
+
+        let ac_sq = (sum_aa - (sum_a * sum_a) / self.n_f).max(0.0);
+        let nac = ac_sq.sqrt();
+        let ccoeff = if nac > 1e-3 && self.nbc > 1e-3 {
+            ab_c / (nac * self.nbc)
+        } else {
+            0.0
+        };
+        (ccorr, ccoeff)
     }
 }
 
@@ -140,20 +226,7 @@ fn base_template() -> &'static Array3<u8> {
     })
 }
 
-pub(crate) fn get_diamond_template_and_mask(
-    target_h: usize,
-    target_w: usize,
-) -> Arc<CachedDiamondTpl> {
-    type DiamondCache = OnceLock<Mutex<HashMap<(usize, usize), Arc<CachedDiamondTpl>>>>;
-    static CACHE: DiamondCache = OnceLock::new();
-    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (target_h, target_w);
-    if let Ok(guard) = cache.lock()
-        && let Some(hit) = guard.get(&key)
-    {
-        return Arc::clone(hit);
-    }
-
+fn build_diamond_template_and_mask(target_h: usize, target_w: usize) -> (Array3<u8>, Array2<u8>) {
     let base = base_template();
     let tpl_bgr = resize_u8_hwc(base.view(), target_w, target_h, Interpolation::Area)
         .unwrap_or_else(|_| base.clone());
@@ -177,14 +250,73 @@ pub(crate) fn get_diamond_template_and_mask(
         },
     ];
     draw_filled_convex_poly_u8(&mut mask, &pts, 255);
+    (tpl_bgr, mask)
+}
+
+pub(crate) fn get_diamond_template_and_mask(
+    target_h: usize,
+    target_w: usize,
+) -> Arc<CachedDiamondTpl> {
+    type DiamondCache = OnceLock<Mutex<HashMap<(usize, usize), Arc<CachedDiamondTpl>>>>;
+    static CACHE: DiamondCache = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = (target_h, target_w);
+    if let Ok(guard) = cache.lock()
+        && let Some(hit) = guard.get(&key)
+    {
+        return Arc::clone(hit);
+    }
+
+    let (tpl_bgr, mask) = build_diamond_template_and_mask(target_h, target_w);
     let tpl_gray = bgr_to_gray(tpl_bgr.view()).expect("3-ch template bgr_to_gray");
+    let mut sum_b = 0.0f64;
+    let mut sum_bb = 0.0f64;
+    let mut pts_bgr: Vec<(u16, u16, [f64; 3])> = Vec::with_capacity(target_h * target_w);
+    for y in 0..target_h {
+        for x in 0..target_w {
+            if mask[[y, x]] == 0 {
+                continue;
+            }
+            let b0 = tpl_bgr[[y, x, 0]] as f64;
+            let b1 = tpl_bgr[[y, x, 1]] as f64;
+            let b2 = tpl_bgr[[y, x, 2]] as f64;
+            sum_b += b0 + b1 + b2;
+            sum_bb += b0 * b0 + b1 * b1 + b2 * b2;
+            pts_bgr.push((y as u16, x as u16, [b0, b1, b2]));
+        }
+    }
+    let n_f = (pts_bgr.len() * 3) as f64;
+    let mean_b = if n_f > 0.0 { sum_b / n_f } else { 0.0 };
+    let nb = sum_bb.sqrt();
+    let mut bc_sq = 0.0f64;
+    let mut masked_taps = Vec::with_capacity(pts_bgr.len());
+    for (y, x, vb) in pts_bgr {
+        let db0 = vb[0] - mean_b;
+        let db1 = vb[1] - mean_b;
+        let db2 = vb[2] - mean_b;
+        bc_sq += db0 * db0 + db1 * db1 + db2 * db2;
+        masked_taps.push(MaskedDiamondTap {
+            y,
+            x,
+            vb,
+            db: [db0, db1, db2],
+        });
+    }
+    let nbc = bc_sq.sqrt();
     let item = Arc::new(CachedDiamondTpl {
-        tpl_bgr,
-        mask,
+        tpl_h: target_h,
+        tpl_w: target_w,
         tpl_gray,
         fft_cache: Arc::new(Mutex::new(HashMap::new())),
+        masked_taps,
+        n_f,
+        nb,
+        nbc,
     });
     if let Ok(mut guard) = cache.lock() {
+        if guard.len() >= 16 {
+            guard.clear();
+        }
         guard.insert(key, Arc::clone(&item));
     }
     item
@@ -193,10 +325,11 @@ pub(crate) fn get_diamond_template_and_mask(
 /// Evaluates masked BGR `TM_CCORR_NORMED` and `TM_CCOEFF_NORMED` at a single patch location
 /// using the global scalar mean across all `3 * N_m` masked channel samples (matching NumPy
 /// `a - a.mean()` in `src/zoom_slider.py:113-123`).
+#[cfg(test)]
 pub(crate) fn masked_bgr_ccorr_and_ccoeff(
     patch: ArrayView3<'_, u8>,
     tpl: ArrayView3<'_, u8>,
-    mask: ArrayView2<'_, u8>,
+    mask: ndarray::ArrayView2<'_, u8>,
 ) -> (f64, f64) {
     let (h, w, c) = tpl.dim();
     if patch.dim() != (h, w, c) || mask.dim() != (h, w) || c < 3 {
@@ -290,11 +423,6 @@ impl ZoomSliderDetector {
             return None;
         }
 
-        let roi_bgr = if channels > 3 {
-            roi.slice(s![.., .., 0..3])
-        } else {
-            roi
-        };
         let cached = get_diamond_template_and_mask(tpl_h, tpl_w);
         // Pass `roi` (which may be contiguous 4-ch BGRA) directly to `bgr_to_gray` so it hits the
         // contiguous row slice fast path; `bgr_to_gray` ignores channel 3 identically.
@@ -303,9 +431,7 @@ impl ZoomSliderDetector {
         let prep = cached.get_or_prepare_fft(gi_h, gi_w)?;
         let (_, (px0, py0)) = match_template_u8_ccoeff_prepared_argmax(roi_gray.view(), &prep).ok()?;
 
-        let patch = roi_bgr.slice(s![py0..py0 + tpl_h, px0..px0 + tpl_w, ..]);
-        let (ccorr, ccoeff) =
-            masked_bgr_ccorr_and_ccoeff(patch, cached.tpl_bgr.view(), cached.mask.view());
+        let (ccorr, ccoeff) = cached.eval_masked_bgr_ccorr_and_ccoeff(roi, py0, px0);
         if ccorr < SLIDER_MIN_CCORR {
             return None;
         }
@@ -396,6 +522,11 @@ impl ZoomSliderDetector {
             let s_7 = (MAP7_SCALE_MID_1440P - MAP7_SCALE_SLOPE_1440P * (t - 0.50))
                 .clamp(MAP7_SCALE_MIN_1440P, MAP7_SCALE_MAX_1440P);
             return Some(s_7 * inv_map);
+        }
+        if map_id == 37 {
+            let s_37 = (MAP37_SCALE_MID_1440P - MAP37_SCALE_SLOPE_1440P * (t - 0.50))
+                .clamp(MAP37_SCALE_MIN_1440P, MAP37_SCALE_MAX_1440P);
+            return Some(s_37 * inv_map);
         }
         let s_m2 = (SCALE_T0_1440P + (SCALE_T1_1440P - SCALE_T0_1440P) * t) * inv_map;
         Some(s_m2 * map_scale_multiplier(map_id))
@@ -575,6 +706,44 @@ mod tests {
     }
 
     #[test]
+    fn map37_scale_matches_measured_calibration_and_max_zoom() {
+        let make_res = |t: f64| ZoomSliderResult {
+            success: true,
+            found: true,
+            ratio_t: t,
+            rho: RHO_MIN + t * RHO_SPAN,
+            scale: 0.0,
+            match_score: 1.0,
+            score: 1.0,
+            ccoeff: 1.0,
+            box_coords: [0; 4],
+            x_track: 0.0,
+            y_thumb_global: 0.0,
+            total_span: 256.0,
+        };
+        let r_meas = make_res(0.257_812_5);
+        let s_1080 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 1920, 1080)
+            .expect("map 37 1080p scale");
+        let s_1440 = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 2560, 1440)
+            .expect("map 37 1440p scale");
+        assert!(
+            (s_1080 - 1.316_00).abs() / 1.316_00 <= 0.005,
+            "1080p got={s_1080:.5}, expected ~1.31600"
+        );
+        assert!(
+            (s_1440 - 0.986_6).abs() / 0.986_6 <= 0.005,
+            "1440p got={s_1440:.5}, expected ~0.9866"
+        );
+        let r_max = make_res(1.0);
+        let s_max = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_max), 37, 2560, 1440)
+            .expect("map 37 max zoom scale");
+        assert!((s_max - SCALE_T1_1440P).abs() < 1e-4, "s_max={s_max}");
+        let s_uw = ZoomSliderDetector::get_map_scale_for_dims(Some(&r_meas), 37, 3440, 1440)
+            .expect("map 37 3440x1440 scale");
+        assert!((s_uw - s_1440).abs() < 1e-9);
+    }
+
+    #[test]
     fn non_16_9_map_scale_and_slider_roundtrip() {
         let make_res = |t: f64| ZoomSliderResult {
             success: true,
@@ -652,5 +821,19 @@ mod tests {
             res_1610.scale,
             1.1214 * 1.2
         );
+    }
+
+    #[test]
+    fn fast_masked_diamond_ccorr_ccoeff_matches_two_pass() {
+        let cached = get_diamond_template_and_mask(31, 31);
+        let (tpl_bgr, mask) = build_diamond_template_and_mask(31, 31);
+        let roi = Array3::from_shape_fn((64, 72, 4), |(y, x, c)| {
+            ((y * 29 + x * 17 + c * 43) % 256) as u8
+        });
+        let (fast_c, fast_f) = cached.eval_masked_bgr_ccorr_and_ccoeff(roi.view(), 13, 19);
+        let patch = roi.slice(s![13..44, 19..50, 0..3]);
+        let (ref_c, ref_f) = masked_bgr_ccorr_and_ccoeff(patch, tpl_bgr.view(), mask.view());
+        assert!((fast_c - ref_c).abs() < 1e-12, "ccorr {fast_c} vs {ref_c}");
+        assert!((fast_f - ref_f).abs() < 1e-12, "ccoeff {fast_f} vs {ref_f}");
     }
 }

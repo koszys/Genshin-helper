@@ -11,8 +11,8 @@
         return;
     }
 
-    const SCRIPT_VERSION = 'v5.11.0';
-    const SCRIPT_BUILD = '5.11.0-r1';
+    const SCRIPT_VERSION = 'v5.13.0';
+    const SCRIPT_BUILD = '5.13.0-r1';
 
     function bootGenshinHelper() {
     if (window.__gh_booted_build === SCRIPT_BUILD) return;
@@ -92,6 +92,24 @@
     let playerLastState = null;
     let playerUnwrappedDir = null;
     let playerUnwrappedRot = null;
+    const smoothAnim = {
+        rafId: null,
+        lastTs: 0,
+        activeCtx: null,
+        curLat: null,
+        curLng: null,
+        tgtLat: null,
+        tgtLng: null,
+        curDir: null,
+        tgtDir: null,
+        curRot: null,
+        tgtRot: null,
+        hasCam: false,
+        wantPan: false,
+        panZoom: null,
+        panLat: null,
+        panLng: null
+    };
     let dragBoundContainerEl = null;
     let dragListenersCleanup = null;
     let layerTimers = [];
@@ -136,6 +154,7 @@
     let routeLoadSeq = 0;
     let routeDomClickHandler = null;
     let routeDetailObserver = null;
+    let routeDetailObserverTimer = null;
     let routeDetailTimers = [];
     let routeHashChangeHandler = null;
     let lastObservedRouteDomFp = '';
@@ -280,10 +299,10 @@
 
     function isProtectedSpaNode(el) {
         if (!el || el.nodeType !== 1) return true;
-        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx')) {
+        if (el.matches && el.matches('.gt-modal, .gt-popup-root, .map-loading-mask, .leaflet-container, #gh-mini-toast, #gh-recenter-btn, #gh-diag-modal-overlay, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
-        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx')) {
+        if (el.closest && el.closest('.gt-modal, .gt-popup-root, .map-loading-mask, #gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn')) {
             return true;
         }
         if (el.querySelector && el.querySelector('.leaflet-container')) {
@@ -416,6 +435,7 @@
         const existing = document.getElementById('gh-recenter-btn');
         if (autoPanEnabled) {
             if (existing) existing.classList.remove('gh-recenter-visible');
+            if (document.body) document.body.classList.remove('gh-recenter-shown');
             return;
         }
         injectThemeStyles();
@@ -443,12 +463,17 @@
         btn.title = tr('page.unpin.recenter_title');
         btn.setAttribute('aria-label', label.textContent);
         btn.classList.add('gh-recenter-visible');
+        if (document.body) document.body.classList.add('gh-recenter-shown');
     }
 
     function setAutoPanPinned(pinned, opts = {}) {
         const next = Boolean(pinned);
         const changed = autoPanEnabled !== next;
         autoPanEnabled = next;
+        if (!next && typeof _cancelSmoothAnim === 'function') {
+            smoothAnim.wantPan = false;
+            _cancelSmoothAnim();
+        }
         updateRecenterButtonUI();
         if (changed && activeWebRoute && activeWebRoute.active) {
             // "Về nhân vật" is highlighted only while the map is not following the player.
@@ -584,6 +609,7 @@
             }
             if (typeof renderManualLocDock === 'function') renderManualLocDock();
             if (typeof renderManualLocBanner === 'function') renderManualLocBanner();
+            if (typeof renderFocusStars === 'function') renderFocusStars(findMapContext(), getCurrentWebMapId());
             lastLanPinsFp = '';
             const curCtx = typeof findMapContext === 'function' ? findMapContext() : null;
             if (typeof _isHoyolabRouteDetailActive === 'function' && !_isHoyolabRouteDetailActive(curCtx)) {
@@ -733,9 +759,25 @@
             #gh-recenter-btn, #gh-recenter-btn *,
             #gh-mini-toast, #gh-mini-toast *,
             #gh-manual-loc-dock, #gh-manual-loc-dock *,
+            #gh-focus-clear-btn, .gh-filter-star-btn,
             #gh-manual-loc-banner, #gh-manual-loc-banner *,
             #gh-manual-loc-ctx, #gh-manual-loc-ctx * {
-                font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
+                font-family: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif !important;
+            }
+            .gh-root :focus-visible,
+            #gh-route-bar :focus-visible,
+            #gh-route-drawer :focus-visible,
+            #gh-manual-loc-dock :focus-visible,
+            #gh-target-lock-pill :focus-visible,
+            #gh-popup-navigate-btn:focus-visible,
+            .gh-filter-star-btn:focus-visible {
+                outline: 2px solid #E4CF9F !important;
+                outline-offset: 2px !important;
+            }
+            body.gh-has-route-drawer #underground-elevator,
+            body.gh-has-route-drawer .underground-elevator {
+                right: 334px !important;
+                transition: right 160ms ease;
             }
             .gh-root, .gh-root * {
                 box-sizing: border-box;
@@ -863,6 +905,78 @@
                 align-items: center;
                 gap: 6px;
                 pointer-events: auto;
+            }
+            .gh-filter-star-btn {
+                position: absolute;
+                top: 2px;
+                left: 2px;
+                z-index: 4;
+                width: 22px;
+                height: 22px;
+                padding: 0;
+                border-radius: 50%;
+                border: 1px solid rgba(211, 188, 142, 0.48);
+                background: rgba(21, 25, 35, 0.86);
+                color: #F2ECE0;
+                font-size: 12px;
+                line-height: 1;
+                display: inline-flex;
+                align-items: center;
+                justify-content: center;
+                cursor: pointer;
+                opacity: 0.88;
+                box-shadow: 0 2px 5px rgba(0, 0, 0, 0.45);
+                transition: transform 0.12s ease, opacity 0.12s ease, background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+            }
+            .gh-filter-star-btn::after {
+                content: '';
+                position: absolute;
+                inset: -3px;
+            }
+            .gh-filter-star-btn:hover {
+                opacity: 1;
+                transform: scale(1.08);
+                border-color: #E4CF9F;
+                color: #E4CF9F;
+                background: rgba(43, 50, 68, 0.96);
+            }
+            .gh-filter-star-btn.is-active {
+                opacity: 1;
+                border-color: #E0AB58;
+                background: rgba(68, 52, 24, 0.96);
+                color: #E4CF9F;
+                box-shadow: 0 0 6px rgba(224, 171, 88, 0.42);
+            }
+            .gh-filter-star-btn--rail {
+                top: -2px;
+                left: -2px;
+                width: 18px;
+                height: 18px;
+                font-size: 11px;
+            }
+            .gh-filter-item-focused {
+                box-shadow: inset 0 0 0 1.5px rgba(224, 171, 88, 0.85) !important;
+            }
+            #gh-focus-clear-btn {
+                display: none;
+                align-items: center;
+                gap: 4px;
+                height: 30px;
+                padding: 0 10px;
+                border-radius: 999px;
+                border: 1px solid #E0AB58;
+                background: rgba(58, 42, 16, 0.94);
+                color: #E4CF9F;
+                font-size: 12px;
+                font-weight: 600;
+                line-height: 1;
+                cursor: pointer;
+                white-space: nowrap;
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.2), 0 8px 20px rgba(8, 10, 16, 0.55);
+            }
+            #gh-focus-clear-btn:hover {
+                background: rgba(82, 60, 22, 0.96);
+                color: #F2ECE0;
             }
             #gh-manual-loc-btn,
             #gh-manual-lock-badge {
@@ -1047,7 +1161,7 @@
                 transform-origin: 50% 50%;
                 transform: translate(-50%, -50%) rotate(var(--gh-rot, 0deg));
                 opacity: 0;
-                transition: transform 90ms linear, opacity 160ms ease;
+                transition: opacity 160ms ease;
                 will-change: transform;
                 pointer-events: none;
             }
@@ -1062,7 +1176,6 @@
                 height: 30px;
                 transform-origin: 50% 50%;
                 transform: translate(-50%, -50%) rotate(var(--gh-dir, 0deg));
-                transition: transform 90ms linear;
                 will-change: transform;
                 filter: drop-shadow(0 2px 6px rgba(20, 24, 34, 0.88));
                 pointer-events: none;
@@ -1078,20 +1191,20 @@
                 z-index: 450;
             }
             .gh-tsp-chevron-text {
-                font-family: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
+                font-family: 'Be Vietnam Pro', -apple-system, BlinkMacSystemFont, 'Segoe UI', Arial, sans-serif;
                 font-size: 11px;
                 font-weight: 700;
-                fill: #e0f2fe;
-                stroke: #0f172a;
+                fill: #F2ECE0;
+                stroke: #141822;
                 stroke-width: 2.2px;
                 paint-order: stroke;
                 letter-spacing: 2px;
             }
             .gh-tsp-stop-label {
                 font-family: 'JetBrains Mono', 'SF Mono', Consolas, Monaco, monospace;
-                font-size: 10px;
+                font-size: 11px;
                 font-weight: 700;
-                fill: #f8fafc;
+                fill: #F2ECE0;
             }
 
             /* --- Floating Web Route Companion Pill --- */
@@ -1370,6 +1483,20 @@
                 font-size: 11px;
                 color: #B0A89A;
             }
+            #gh-route-drawer .gh-drawer-age {
+                flex-shrink: 0;
+                font-size: 10px;
+                padding: 1px 5px;
+                border-radius: 4px;
+                background: rgba(255, 255, 255, 0.06);
+                color: #9E9689;
+                font-family: 'JetBrains Mono', Consolas, monospace !important;
+            }
+            #gh-route-drawer .gh-drawer-age.is-respawned {
+                background: rgba(82, 196, 160, 0.16);
+                color: #52C4A0;
+                border: 1px solid rgba(82, 196, 160, 0.35);
+            }
             #gh-route-drawer .gh-drawer-reset {
                 width: 22px;
                 height: 22px;
@@ -1599,19 +1726,21 @@
                 margin-left: 8px;
                 padding: 5px 11px;
                 border-radius: 999px;
-                border: 1px solid rgba(251, 191, 36, 0.65);
-                background: linear-gradient(135deg, rgba(217, 119, 6, 0.92), rgba(180, 83, 9, 0.92));
-                color: #fffbeb;
+                border: 1px solid rgba(211, 188, 142, 0.58);
+                background: rgba(43, 50, 68, 0.94);
+                color: #E4CF9F;
                 font-size: 12px;
                 font-weight: 600;
                 line-height: 1.2;
                 cursor: pointer;
                 white-space: nowrap;
-                box-shadow: 0 2px 10px rgba(217, 119, 6, 0.35);
-                transition: transform 0.12s ease, filter 0.15s ease;
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 2px 10px rgba(8, 10, 16, 0.45);
+                transition: transform 0.12s ease, background-color 0.15s ease, border-color 0.15s ease;
             }
             #gh-popup-navigate-btn:hover:not(:disabled) {
-                filter: brightness(1.12);
+                background: rgba(51, 59, 80, 0.98);
+                border-color: #E4CF9F;
+                color: #F2ECE0;
                 transform: translateY(-1px);
             }
             #gh-popup-navigate-btn:disabled {
@@ -1619,31 +1748,35 @@
                 cursor: wait;
             }
             #gh-popup-navigate-btn.is-locked {
-                border-color: rgba(248, 113, 113, 0.72);
-                background: linear-gradient(135deg, rgba(185, 28, 28, 0.92), rgba(153, 27, 27, 0.92));
-                color: #fef2f2;
-                box-shadow: 0 2px 10px rgba(220, 38, 38, 0.35);
+                border-color: rgba(238, 130, 125, 0.68);
+                background: rgba(127, 29, 29, 0.88);
+                color: #FDE8E8;
+                box-shadow: 0 2px 10px rgba(127, 29, 29, 0.35);
             }
             #gh-target-lock-pill {
                 position: fixed;
                 bottom: 22px;
                 left: 50%;
                 transform: translateX(-50%);
-                z-index: 999990;
+                z-index: 2147483644;
                 display: inline-flex;
                 align-items: center;
                 gap: 8px;
                 max-width: min(440px, 88vw);
                 padding: 6px 10px 6px 12px;
                 border-radius: 999px;
-                border: 1px solid rgba(251, 191, 36, 0.65);
-                background: rgba(15, 23, 42, 0.92);
-                color: #fef3c7;
+                border: 1px solid rgba(211, 188, 142, 0.56);
+                background: rgba(26, 30, 40, 0.95);
+                color: #F2ECE0;
                 font-size: 12px;
                 font-weight: 600;
-                box-shadow: 0 6px 24px rgba(0, 0, 0, 0.45);
+                box-shadow: inset 0 0 0 1px rgba(211, 188, 142, 0.14), 0 6px 24px rgba(8, 10, 16, 0.52);
                 backdrop-filter: blur(8px);
                 pointer-events: auto;
+                transition: bottom 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+            }
+            body.gh-recenter-shown #gh-target-lock-pill {
+                bottom: 68px;
             }
             #gh-target-lock-pill .gh-lock-pill-name {
                 overflow: hidden;
@@ -1655,17 +1788,17 @@
                 flex-shrink: 0;
                 padding: 3px 9px;
                 border-radius: 999px;
-                border: 1px solid rgba(248, 113, 113, 0.65);
-                background: rgba(220, 38, 38, 0.22);
-                color: #fecaca;
+                border: 1px solid rgba(238, 130, 125, 0.62);
+                background: rgba(238, 130, 125, 0.2);
+                color: #FDE2E1;
                 font-size: 11px;
                 font-weight: 600;
                 cursor: pointer;
                 transition: background 0.15s ease;
             }
             #gh-target-lock-pill .gh-lock-pill-cancel:hover {
-                background: rgba(220, 38, 38, 0.45);
-                color: #ffffff;
+                background: rgba(238, 130, 125, 0.38);
+                color: #FFFFFF;
             }
 
             /* --- 4-Corner Target Pin Reticle (mirrors Radar SelectedFrame) --- */
@@ -1758,8 +1891,9 @@
                 50% { transform: scale(1.08); }
             }
             @media (prefers-reduced-motion: reduce) {
-                .gh-target-reticle-svg {
-                    animation: none;
+                .gh-target-reticle-svg,
+                .gh-player-pulse-ring {
+                    animation: none !important;
                 }
             }
 
@@ -1818,7 +1952,26 @@
     // =========================================================================
     // 2. Deep Map Context & Native MarkerList Resolver
     // =========================================================================
+    let cachedMapCtx = null;
     function findMapContext() {
+        if (
+            cachedMapCtx &&
+            cachedMapCtx.container &&
+            cachedMapCtx.container.isConnected &&
+            cachedMapCtx.map &&
+            (!cachedMapCtx.map._container || cachedMapCtx.map._container === cachedMapCtx.container) &&
+            (!cachedMapCtx.container._leaflet_map || cachedMapCtx.container._leaflet_map === cachedMapCtx.map) &&
+            (!cachedMapCtx.vm || cachedMapCtx.vm.map === cachedMapCtx.map) &&
+            (cachedMapCtx.ciLayer || (Array.isArray(cachedMapCtx.markerList) && cachedMapCtx.markerList.length > 0))
+        ) {
+            return {
+                map: cachedMapCtx.map,
+                ciLayer: cachedMapCtx.ciLayer,
+                markerList: cachedMapCtx.markerList,
+                vm: cachedMapCtx.vm
+            };
+        }
+
         let map = null;
         let ciLayer = null;
         let markerList = null;
@@ -1843,7 +1996,7 @@
             }
         }
 
-        if (!markerList || !map) {
+        if (!map || (!ciLayer && !markerList)) {
             const all = document.querySelectorAll('*');
             for (let i = 0; i < all.length; i++) {
                 const v = all[i].__vue__;
@@ -1851,7 +2004,7 @@
                     if (!map && v.map && v.map._layers) map = v.map;
                     if (!ciLayer && v.ciLayer) ciLayer = v.ciLayer;
                     if (!markerList && Array.isArray(v.markerList) && v.markerList.length > 0) markerList = v.markerList;
-                    if (map && markerList) {
+                    if (map && (ciLayer || markerList)) {
                         vm = v;
                         break;
                     }
@@ -1861,6 +2014,11 @@
 
         if (!map && window.map && window.map._layers) map = window.map;
 
+        if (container && map && (ciLayer || (Array.isArray(markerList) && markerList.length > 0))) {
+            cachedMapCtx = { container, map, ciLayer, markerList, vm };
+        } else {
+            cachedMapCtx = null;
+        }
         return { map, ciLayer, markerList, vm };
     }
 
@@ -2375,11 +2533,140 @@
         wrapEl.setAttribute('title', tr('page.marker.title', { lat: latStr, lng: lngStr, floor: floorTag }));
     }
 
+    function _cancelSmoothAnim() {
+        if (smoothAnim.rafId !== null) {
+            try { cancelAnimationFrame(smoothAnim.rafId); } catch (e) {}
+            smoothAnim.rafId = null;
+        }
+        smoothAnim.lastTs = 0;
+    }
+
+    function _applyRenderedPose(lat, lng, dir, hasCam, rot) {
+        if (playerMarkerLayer && typeof playerMarkerLayer.setLatLng === 'function') {
+            playerMarkerLayer.setLatLng([lat, lng]);
+        } else if (playerDomMarkerEl && playerDomMapRef && typeof playerDomMapRef.latLngToLayerPoint === 'function') {
+            const pt = playerDomMapRef.latLngToLayerPoint([lat, lng]);
+            playerDomMarkerEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
+        }
+        const wrapEl = playerMarkerLayer ? playerMarkerWrapEl : playerDomWrapEl;
+        if (wrapEl) {
+            wrapEl.style.setProperty('--gh-dir', `${dir.toFixed(2)}deg`);
+            if (hasCam) {
+                wrapEl.style.setProperty('--gh-rot', `${rot.toFixed(2)}deg`);
+                wrapEl.classList.add('gh-has-fov');
+            } else {
+                wrapEl.classList.remove('gh-has-fov');
+            }
+        }
+    }
+
+    function _smoothAnimTick(ts) {
+        smoothAnim.rafId = null;
+        if (document.hidden || !smoothAnim.activeCtx || !smoothAnim.activeCtx.map) {
+            smoothAnim.lastTs = 0;
+            return;
+        }
+        const rawDt = smoothAnim.lastTs ? (ts - smoothAnim.lastTs) / 1000 : 1 / 60;
+        smoothAnim.lastTs = ts;
+        const dt = Math.max(0.001, Math.min(0.05, Number.isFinite(rawDt) ? rawDt : 1 / 60));
+
+        const posAlpha = 1 - Math.exp(-dt * 14);
+        const angAlpha = 1 - Math.exp(-dt * 18);
+        const panAlpha = 1 - Math.exp(-dt * 12);
+
+        if (smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+            if (smoothAnim.curLat === null || smoothAnim.curLng === null) {
+                smoothAnim.curLat = smoothAnim.tgtLat;
+                smoothAnim.curLng = smoothAnim.tgtLng;
+            } else {
+                smoothAnim.curLat += (smoothAnim.tgtLat - smoothAnim.curLat) * posAlpha;
+                smoothAnim.curLng += (smoothAnim.tgtLng - smoothAnim.curLng) * posAlpha;
+            }
+        }
+        if (smoothAnim.tgtDir !== null) {
+            smoothAnim.curDir = smoothAnim.curDir === null
+                ? smoothAnim.tgtDir
+                : smoothAnim.curDir + (smoothAnim.tgtDir - smoothAnim.curDir) * angAlpha;
+        }
+        if (smoothAnim.hasCam && smoothAnim.tgtRot !== null) {
+            smoothAnim.curRot = smoothAnim.curRot === null
+                ? smoothAnim.tgtRot
+                : smoothAnim.curRot + (smoothAnim.tgtRot - smoothAnim.curRot) * angAlpha;
+        }
+
+        const posErr = (smoothAnim.curLat !== null && smoothAnim.tgtLat !== null)
+            ? Math.hypot(smoothAnim.tgtLat - smoothAnim.curLat, smoothAnim.tgtLng - smoothAnim.curLng)
+            : 0;
+        const dirErr = (smoothAnim.curDir !== null && smoothAnim.tgtDir !== null)
+            ? Math.abs(smoothAnim.tgtDir - smoothAnim.curDir)
+            : 0;
+        const rotErr = (smoothAnim.hasCam && smoothAnim.curRot !== null && smoothAnim.tgtRot !== null)
+            ? Math.abs(smoothAnim.tgtRot - smoothAnim.curRot)
+            : 0;
+
+        if (posErr < 0.08 && smoothAnim.tgtLat !== null) {
+            smoothAnim.curLat = smoothAnim.tgtLat;
+            smoothAnim.curLng = smoothAnim.tgtLng;
+        }
+        if (dirErr < 0.15 && smoothAnim.tgtDir !== null) smoothAnim.curDir = smoothAnim.tgtDir;
+        if (rotErr < 0.15 && smoothAnim.hasCam && smoothAnim.tgtRot !== null) smoothAnim.curRot = smoothAnim.tgtRot;
+
+        let panErr = 0;
+        if (smoothAnim.wantPan && autoPanEnabled && !routeInspecting && smoothAnim.tgtLat !== null && smoothAnim.tgtLng !== null) {
+            const map = smoothAnim.activeCtx.map;
+            const curCenter = typeof map.getCenter === 'function' ? map.getCenter() : null;
+            const baseLat = (smoothAnim.panLat !== null) ? smoothAnim.panLat : (curCenter ? curCenter.lat : smoothAnim.tgtLat);
+            const baseLng = (smoothAnim.panLng !== null) ? smoothAnim.panLng : (curCenter ? curCenter.lng : smoothAnim.tgtLng);
+            const nextPanLat = baseLat + (smoothAnim.tgtLat - baseLat) * panAlpha;
+            const nextPanLng = baseLng + (smoothAnim.tgtLng - baseLng) * panAlpha;
+            panErr = Math.hypot(smoothAnim.tgtLat - nextPanLat, smoothAnim.tgtLng - nextPanLng);
+            const finalLat = panErr < 0.15 ? smoothAnim.tgtLat : nextPanLat;
+            const finalLng = panErr < 0.15 ? smoothAnim.tgtLng : nextPanLng;
+            const moveStep = Math.hypot(finalLat - baseLat, finalLng - baseLng);
+            if (moveStep >= 0.05 || (panErr < 0.15 && Math.hypot(finalLat - baseLat, finalLng - baseLng) > 0.01)) {
+                smoothAnim.panLat = finalLat;
+                smoothAnim.panLng = finalLng;
+                const zoom = (typeof smoothAnim.panZoom === 'number' && Number.isFinite(smoothAnim.panZoom))
+                    ? smoothAnim.panZoom
+                    : (typeof map.getZoom === 'function' ? map.getZoom() : undefined);
+                if (typeof map.setView === 'function') {
+                    map.setView([finalLat, finalLng], zoom, { animate: false });
+                }
+            }
+            if (panErr < 0.15) panErr = 0;
+        }
+
+        if (smoothAnim.curLat !== null && smoothAnim.curLng !== null) {
+            _applyRenderedPose(
+                smoothAnim.curLat,
+                smoothAnim.curLng,
+                smoothAnim.curDir || 0,
+                smoothAnim.hasCam,
+                smoothAnim.curRot || 0
+            );
+        }
+
+        if (posErr >= 0.08 || panErr >= 0.15 || dirErr >= 0.15 || rotErr >= 0.15) {
+            smoothAnim.rafId = requestAnimationFrame(_smoothAnimTick);
+        } else {
+            smoothAnim.lastTs = 0;
+        }
+    }
+
+    function _scheduleSmoothAnim() {
+        if (document.hidden || typeof requestAnimationFrame !== 'function') return;
+        if (smoothAnim.rafId === null) {
+            smoothAnim.rafId = requestAnimationFrame(_smoothAnimTick);
+        }
+    }
+
     function _repositionDomPlayerMarker() {
         try {
             if (!playerDomMarkerEl || !playerDomMapRef || !playerLastState) return;
             if (typeof playerDomMapRef.latLngToLayerPoint === 'function') {
-                const pt = playerDomMapRef.latLngToLayerPoint([playerLastState.lat, playerLastState.lng]);
+                const useLat = (smoothAnim.curLat !== null) ? smoothAnim.curLat : playerLastState.lat;
+                const useLng = (smoothAnim.curLng !== null) ? smoothAnim.curLng : playerLastState.lng;
+                const pt = playerDomMapRef.latLngToLayerPoint([useLat, useLng]);
                 playerDomMarkerEl.style.transform = `translate3d(${(pt.x - 22).toFixed(2)}px, ${(pt.y - 22).toFixed(2)}px, 0)`;
             }
         } catch(e) {}
@@ -2428,7 +2715,7 @@
         } catch (e) {}
     }
 
-    function updatePlayerMarker(ctx, data) {
+    function updatePlayerMarker(ctx, data, opts = null) {
         try {
             if (!ctx || !ctx.map || !data || typeof data.lat !== 'number' || typeof data.lng !== 'number') return;
             injectThemeStyles();
@@ -2466,6 +2753,29 @@
                 area_name: data.area_name || (samePrevMap ? playerLastState.area_name : null)
             };
 
+            const animate = Boolean(opts && opts.animate && !document.hidden);
+            const jumpDist = (smoothAnim.curLat !== null && smoothAnim.curLng !== null)
+                ? Math.hypot(data.lat - smoothAnim.curLat, data.lng - smoothAnim.curLng)
+                : Infinity;
+            const snapNow = !animate || !samePrevMap || jumpDist > 250 || smoothAnim.activeCtx !== ctx;
+            smoothAnim.activeCtx = ctx;
+            smoothAnim.tgtLat = data.lat;
+            smoothAnim.tgtLng = data.lng;
+            smoothAnim.tgtDir = playerUnwrappedDir;
+            smoothAnim.tgtRot = playerUnwrappedRot || 0;
+            smoothAnim.hasCam = hasCameraHeading;
+            if (snapNow) {
+                smoothAnim.curLat = data.lat;
+                smoothAnim.curLng = data.lng;
+                smoothAnim.curDir = playerUnwrappedDir;
+                smoothAnim.curRot = playerUnwrappedRot || 0;
+                if (opts && opts.wantPan === false) smoothAnim.wantPan = false;
+            }
+            if (document.hidden) {
+                _cancelSmoothAnim();
+                return;
+            }
+
             // Primary path: native Leaflet L.marker created ONCE, updated in-place via setLatLng + CSS custom properties
             if (window.L && typeof window.L.marker === 'function' && typeof window.L.divIcon === 'function') {
                 if (playerDomMarkerEl) {
@@ -2497,12 +2807,12 @@
                         zIndexOffset: 9000
                     };
                     if (playerPane) markerOpts.pane = PLAYER_PANE_NAME;
-                    playerMarkerLayer = window.L.marker([data.lat, data.lng], markerOpts).addTo(ctx.map);
+                    playerMarkerLayer = window.L.marker([smoothAnim.curLat, smoothAnim.curLng], markerOpts).addTo(ctx.map);
                     playerMarkerMapRef = ctx.map;
                     const el = typeof playerMarkerLayer.getElement === 'function' ? playerMarkerLayer.getElement() : null;
                     playerMarkerWrapEl = el ? el.querySelector('.gh-player-marker-wrap') : null;
-                } else {
-                    playerMarkerLayer.setLatLng([data.lat, data.lng]);
+                } else if (snapNow || createdLayer) {
+                    playerMarkerLayer.setLatLng([smoothAnim.curLat, smoothAnim.curLng]);
                     if (!playerMarkerWrapEl || !playerMarkerWrapEl.isConnected) {
                         const el = typeof playerMarkerLayer.getElement === 'function' ? playerMarkerLayer.getElement() : null;
                         playerMarkerWrapEl = el ? el.querySelector('.gh-player-marker-wrap') : null;
@@ -2515,10 +2825,11 @@
                 _applyPlayerMarkerProps(
                     playerMarkerWrapEl,
                     data,
-                    playerUnwrappedDir,
+                    smoothAnim.curDir,
                     hasCameraHeading,
-                    playerUnwrappedRot || 0
+                    smoothAnim.curRot
                 );
+                if (!snapNow || smoothAnim.wantPan) _scheduleSmoothAnim();
                 return;
             }
 
@@ -2560,10 +2871,12 @@
             _applyPlayerMarkerProps(
                 playerDomWrapEl,
                 data,
-                playerUnwrappedDir,
+                smoothAnim.curDir,
                 hasCameraHeading,
-                playerUnwrappedRot || 0
+                smoothAnim.curRot
             );
+            if (snapNow || createdDom) _repositionDomPlayerMarker();
+            if (!snapNow || smoothAnim.wantPan) _scheduleSmoothAnim();
             _repositionDomPlayerMarker();
         } catch (e) {
             console.error('[Genshin Helper] Error in updatePlayerMarker:', e);
@@ -3422,7 +3735,7 @@
 
     const onWindowMessage = (e) => {
         if (window.__gh_booted_build !== SCRIPT_BUILD) return;
-        if (e.source !== window || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') {
+        if (e.source !== window || e.origin !== window.location.origin || !e.data || e.data.__gh_ext !== true || e.data.dir !== 'to-page') {
             return;
         }
         const msg = e.data;
@@ -3531,7 +3844,11 @@
     }
 
     const onVisibilityChange = () => {
-        if (document.hidden || !pendingVisibleRefresh) return;
+        if (document.hidden) {
+            _cancelSmoothAnim();
+            return;
+        }
+        if (!pendingVisibleRefresh) return;
         pendingVisibleRefresh = false;
         try {
             const ctx = findMapContext();
@@ -3541,8 +3858,14 @@
                 }
                 if (!routeInspecting && lastSyncedView && getCurrentWebMapId() === Number(lastSyncedView.mapId || 2)) {
                     ctx.map.setView([lastSyncedView.lat, lastSyncedView.lng], lastSyncedView.zoom, { animate: false });
+                    smoothAnim.panLat = lastSyncedView.lat;
+                    smoothAnim.panLng = lastSyncedView.lng;
                 }
-                _repositionDomPlayerMarker();
+                if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+                    updatePlayerMarker(ctx, playerLastState, { animate: false });
+                } else {
+                    _repositionDomPlayerMarker();
+                }
                 _scheduleTspRouteRedraw();
                 forceRefreshCaveCanvas(resolveGisVm(ctx));
             }
@@ -3588,6 +3911,36 @@
     const tabVisibilityTimer = setInterval(() => reportTabVisibility(false), 5000);
     reportTabVisibility(false);
 
+    function countRbushItems(tree) {
+        if (!tree) return 0;
+        if (tree.data && Array.isArray(tree.data.children)) {
+            let total = 0;
+            const stack = [tree.data];
+            while (stack.length > 0) {
+                const node = stack.pop();
+                if (!node || !Array.isArray(node.children)) continue;
+                const isLeaf = node.leaf === true || (
+                    node.leaf !== false &&
+                    !(node.children.length > 0 && node.children[0] && Array.isArray(node.children[0].children))
+                );
+                if (isLeaf) {
+                    total += node.children.length;
+                } else {
+                    for (let i = 0; i < node.children.length; i++) {
+                        stack.push(node.children[i]);
+                    }
+                }
+            }
+            return total;
+        }
+        if (typeof tree.all === 'function') {
+            return tree.all().length;
+        }
+        return 0;
+    }
+
+    let lastReportStateFp = '';
+    let lastReportStateTs = 0;
     function reportState() {
         try {
             const ctx = findMapContext();
@@ -3599,25 +3952,37 @@
             }
             const center = ctx.map.getCenter();
             const zoom = ctx.map.getZoom();
-            const markersCount = (ctx.markerList && ctx.markerList.length) || (ctx.ciLayer && ctx.ciLayer._latlngMarkers && ctx.ciLayer._latlngMarkers.all ? ctx.ciLayer._latlngMarkers.all().length : 0);
+            const markersCount = (ctx.markerList && ctx.markerList.length) || countRbushItems(ctx.ciLayer && ctx.ciLayer._latlngMarkers);
             const gisVm = resolveGisVm(ctx);
             const st = gisVm && gisVm.$store && gisVm.$store.state ? gisVm.$store.state : {};
             const areaInfo = st.areaInfo || {};
             const layerInfo = st.layeredExplorationInfo || null;
+            const tabVisible = !document.hidden;
+            const tabFocused = typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false;
+            const areaIdVal = areaInfo.id !== undefined ? areaInfo.id : null;
+            const layerGroupVal = layerInfo && layerInfo.id !== undefined ? layerInfo.id : null;
+            const layerFloorVal = layerInfo && layerInfo.activeFloorId !== undefined ? layerInfo.activeFloorId : null;
+            const fp = `${tabVisible ? 1 : 0}|${tabFocused ? 1 : 0}|${Number(center.lat).toFixed(1)}|${Number(center.lng).toFixed(1)}|${zoom}|${markersCount}|${areaIdVal}|${layerGroupVal}|${layerFloorVal}`;
+            const nowTs = Date.now();
+            if (document.hidden && fp === lastReportStateFp && (nowTs - lastReportStateTs) < 15000) {
+                return;
+            }
+            lastReportStateFp = fp;
+            lastReportStateTs = nowTs;
             apiRequest('/report_state', {
                 method: 'POST',
                 body: {
                     tab_id: GH_TAB_ID,
                     provider_id: 'hoyolab',
-                    tab_visible: !document.hidden,
-                    tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
+                    tab_visible: tabVisible,
+                    tab_focused: tabFocused,
                     center: [center.lat, center.lng],
                     zoom: zoom,
                     markersCount: markersCount,
-                    activeAreaId: areaInfo.id !== undefined ? areaInfo.id : null,
+                    activeAreaId: areaIdVal,
                     activeAreaName: areaInfo.name || null,
-                    layeredGroupId: layerInfo && layerInfo.id !== undefined ? layerInfo.id : null,
-                    layeredFloorId: layerInfo && layerInfo.activeFloorId !== undefined ? layerInfo.activeFloorId : null,
+                    layeredGroupId: layerGroupVal,
+                    layeredFloorId: layerFloorVal,
                     scriptVersion: SCRIPT_VERSION,
                     scriptBuild: SCRIPT_BUILD,
                     runtimeMode: 'extension'
@@ -3698,9 +4063,9 @@
                 z-index: 2147483647; display: flex; align-items: center; justify-content: center;
             `;
 
-            const badgeBg = hasWorldCoords ? 'rgba(34, 197, 94, 0.16)' : 'rgba(245, 158, 11, 0.16)';
-            const badgeBorder = hasWorldCoords ? 'rgba(34, 197, 94, 0.45)' : 'rgba(245, 158, 11, 0.45)';
-            const badgeColor = hasWorldCoords ? '#4ade80' : '#fbbf24';
+            const badgeBg = hasWorldCoords ? 'rgba(82, 196, 160, 0.16)' : 'rgba(224, 171, 88, 0.16)';
+            const badgeBorder = hasWorldCoords ? 'rgba(82, 196, 160, 0.45)' : 'rgba(224, 171, 88, 0.45)';
+            const badgeColor = hasWorldCoords ? '#52C4A0' : '#E0AB58';
             let noteSavedOnce = false;
 
             const mkEl = (tag, styleText, props, children) => {
@@ -3717,37 +4082,37 @@
 
             const modalCard = mkEl(
                 'div',
-                'background: rgba(15, 23, 42, 0.98); border: 1px solid rgba(245, 158, 11, 0.55); border-radius: 16px; padding: 20px 24px; max-width: 540px; width: 92%; color: #fff; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
+                'background: rgba(26, 30, 40, 0.98); border: 1px solid rgba(211, 188, 142, 0.55); border-radius: 14px; padding: 20px 24px; max-width: 540px; width: 92%; color: #F2ECE0; box-shadow: 0 24px 60px rgba(0,0,0,0.85); display: flex; flex-direction: column; gap: 11px;',
                 null,
                 [
-                    mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(51, 65, 85, 0.6); padding-bottom: 10px;', null, [
+                    mkEl('div', 'display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; border-bottom: 1px solid rgba(211, 188, 142, 0.22); padding-bottom: 10px;', null, [
                         mkEl('div', '', null, [
-                            mkEl('strong', 'color: #fbbf24; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
-                            mkEl('div', 'font-size: 11.5px; color: #7dd3fc; margin-top: 2px;', { id: 'gh-note-folder', className: 'gh-mono' }),
+                            mkEl('strong', 'color: #E4CF9F; font-size: 15px; font-weight: 700;', { id: 'gh-note-title' }),
+                            mkEl('div', "font-family: 'JetBrains Mono', Consolas, monospace; font-size: 11.5px; color: #7EE8FF; margin-top: 2px;", { id: 'gh-note-folder', className: 'gh-mono' }),
                         ]),
                         mkEl('span', `background: ${badgeBg}; border: 1px solid ${badgeBorder}; color: ${badgeColor}; font-size: 11px; font-weight: 600; padding: 3px 8px; border-radius: 999px; white-space: nowrap;`, { id: 'gh-note-badge' }),
                     ]),
-                    mkEl('div', 'font-size: 11.5px; color: #cbd5e1; display: none;', { id: 'gh-note-reason' }),
-                    mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #a7f3d0; background: rgba(16, 185, 129, 0.1); border: 1px solid rgba(16, 185, 129, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
+                    mkEl('div', 'font-size: 11.5px; color: #C2BAAB; display: none;', { id: 'gh-note-reason' }),
+                    mkEl('div', 'font-size: 11.5px; line-height: 1.45; color: #A7F3D0; background: rgba(82, 196, 160, 0.1); border: 1px solid rgba(82, 196, 160, 0.32); border-radius: 9px; padding: 8px 10px;', { id: 'gh-note-discord-hint' }),
                     mkEl('div', 'display: flex; flex-wrap: wrap; gap: 6px;', { id: 'gh-note-tags' }),
-                    mkEl('textarea', 'width: 100%; box-sizing: border-box; background: rgba(2, 6, 23, 0.8); border: 1px solid rgba(56, 189, 248, 0.4); border-radius: 10px; padding: 10px 12px; color: #f8fafc; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
+                    mkEl('textarea', 'width: 100%; box-sizing: border-box; background: #151923; border: 1px solid rgba(211, 188, 142, 0.4); border-radius: 10px; padding: 10px 12px; color: #F2ECE0; font-size: 12.5px; line-height: 1.45; resize: vertical; outline: none; font-family: inherit;', { id: 'gh-diag-note-input', rows: 3 }),
                     mkEl('div', 'display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 8px;', null, [
                         mkEl('div', 'display: flex; gap: 6px; flex-wrap: wrap;', null, [
-                            mkEl('button', 'background: rgba(56, 189, 248, 0.14); border: 1px solid rgba(56, 189, 248, 0.38); color: #7dd3fc; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
-                            mkEl('button', 'background: rgba(245, 158, 11, 0.14); border: 1px solid rgba(245, 158, 11, 0.38); color: #fcd34d; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
+                            mkEl('button', 'background: rgba(126, 232, 255, 0.12); border: 1px solid rgba(126, 232, 255, 0.35); color: #7EE8FF; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-folder', type: 'button' }),
+                            mkEl('button', 'background: rgba(211, 188, 142, 0.14); border: 1px solid rgba(211, 188, 142, 0.38); color: #E4CF9F; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-copy-discord', type: 'button' }),
                             mkEl('button', 'background: rgba(114, 137, 218, 0.16); border: 1px solid rgba(142, 161, 225, 0.45); color: #c7d2fe; border-radius: 8px; padding: 6px 11px; font-size: 11.5px; font-weight: 600; cursor: pointer;', { id: 'gh-note-open-discord', type: 'button' }),
                         ]),
                         mkEl('div', 'display: flex; gap: 8px; flex-wrap: wrap;', null, [
-                            mkEl('button', 'background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.16); color: #94a3b8; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
-                            mkEl('button', 'background: rgba(56, 189, 248, 0.18); border: 1px solid rgba(56, 189, 248, 0.55); color: #e0f2fe; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
-                            mkEl('button', 'background: #d97706; border: none; color: #fff; font-weight: 600; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
+                            mkEl('button', 'background: #2B3244; border: 1px solid rgba(211, 188, 142, 0.25); color: #C2BAAB; border-radius: 8px; padding: 6px 12px; font-size: 12px; cursor: pointer;', { id: 'gh-note-skip', type: 'button' }),
+                            mkEl('button', 'background: rgba(126, 232, 255, 0.18); border: 1px solid rgba(126, 232, 255, 0.5); color: #F2ECE0; font-weight: 600; border-radius: 8px; padding: 6px 13px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save-only', type: 'button' }),
+                            mkEl('button', 'background: #D3BC8E; border: none; color: #1A1E28; font-weight: 700; border-radius: 8px; padding: 6px 14px; font-size: 12px; cursor: pointer;', { id: 'gh-note-save', type: 'button' }),
                         ]),
                     ]),
                     mkEl('div', 'display: flex; justify-content: space-between; align-items: center; gap: 10px;', null, [
-                        mkEl('span', 'font-size: 11px; color: #64748b;', { id: 'gh-note-shortcut' }),
-                        mkEl('span', 'font-size: 11.5px; color: #4ade80; text-align: right;', { id: 'gh-note-status' }),
+                        mkEl('span', 'font-size: 11px; color: #B0A89A;', { id: 'gh-note-shortcut' }),
+                        mkEl('span', 'font-size: 11.5px; color: #52C4A0; text-align: right;', { id: 'gh-note-status' }),
                     ]),
-                    mkEl('div', 'color: #ef4444; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
+                    mkEl('div', 'color: #EE827D; font-size: 11.5px; min-height: 14px;', { id: 'gh-note-error' }),
                 ]
             );
             overlay.appendChild(modalCard);
@@ -4396,10 +4761,25 @@
                 const targetZoom = (typeof preSwitchZoom === 'number' && Number.isFinite(preSwitchZoom))
                     ? preSwitchZoom
                     : ctx.map.getZoom();
-                if (distFromCur > 250 || document.hidden || areaChanged || shouldTriggerLayerTransition) {
+                if (document.hidden) {
+                    // Background Tab Idle: never pan/redraw tiles while browser tab is hidden.
+                    smoothAnim.wantPan = false;
+                    _cancelSmoothAnim();
+                    pendingVisibleRefresh = true;
+                } else if (distFromCur > 250 || areaChanged || shouldTriggerLayerTransition) {
+                    smoothAnim.wantPan = false;
+                    smoothAnim.panLat = data.lat;
+                    smoothAnim.panLng = data.lng;
+                    smoothAnim.panZoom = targetZoom;
                     ctx.map.setView([data.lat, data.lng], targetZoom, { animate: false });
-                } else if (distFromCur > 4) {
-                    ctx.map.panTo([data.lat, data.lng], { animate: true, duration: 0.16 });
+                } else {
+                    smoothAnim.activeCtx = ctx;
+                    smoothAnim.wantPan = true;
+                    smoothAnim.panZoom = targetZoom;
+                    if (smoothAnim.panLat === null || smoothAnim.panLng === null || Math.hypot(data.lat - smoothAnim.panLat, data.lng - smoothAnim.panLng) > 250) {
+                        smoothAnim.panLat = curCenter ? curCenter.lat : data.lat;
+                        smoothAnim.panLng = curCenter ? curCenter.lng : data.lng;
+                    }
                 }
                 lastSyncedView = {
                     lat: data.lat,
@@ -4407,9 +4787,6 @@
                     zoom: targetZoom,
                     mapId: targetMapId
                 };
-                if (document.hidden) {
-                    pendingVisibleRefresh = true;
-                }
 
                 // Sync underground <-> surface exploration mode when web layer state disagrees
                 if (shouldTriggerLayerTransition) {
@@ -4418,9 +4795,11 @@
                     layerTransitioned = true;
                     handleLayeredExploration(ctx, data, targetZoom, areaChanged);
                 }
+            } else {
+                smoothAnim.wantPan = false;
             }
 
-            updatePlayerMarker(ctx, data);
+            updatePlayerMarker(ctx, data, { animate: !areaChanged && !layerTransitioned && distFromCur <= 250 });
             pushNearbyPinsToServer(
                 data.lat,
                 data.lng,
@@ -5342,6 +5721,17 @@
             });
             manualLocDockEl.appendChild(setBtn);
             manualLocDockEl.appendChild(lockBadge);
+            const focusClearBtn = document.createElement('button');
+            focusClearBtn.id = 'gh-focus-clear-btn';
+            focusClearBtn.type = 'button';
+            focusClearBtn.style.display = 'none';
+            focusClearBtn.addEventListener('click', (evt) => {
+                evt.preventDefault();
+                evt.stopPropagation();
+                if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+                _clearAllFocusKeys(getCurrentWebMapId());
+            });
+            manualLocDockEl.appendChild(focusClearBtn);
             root.appendChild(manualLocDockEl);
         }
         const setBtn = manualLocDockEl.querySelector('#gh-manual-loc-btn');
@@ -5363,6 +5753,17 @@
                 lockBadge.style.display = 'none';
             }
         }
+        try {
+            let leftPx = 20;
+            const fp = document.querySelector('.filter-panel');
+            if (fp && typeof fp.getBoundingClientRect === 'function' && window.innerWidth > 560) {
+                const r = fp.getBoundingClientRect();
+                if (r.width >= 180 && r.width <= 460 && r.left <= 24 && r.right > 20 && r.bottom >= window.innerHeight - 200) {
+                    leftPx = Math.min(Math.round(r.right) + 12, Math.max(20, window.innerWidth - 260));
+                }
+            }
+            manualLocDockEl.style.left = `${leftPx}px`;
+        } catch (_) {}
     }
 
     function renderManualLocBanner() {
@@ -5566,7 +5967,7 @@
         const onPickClick = (ev) => {
             if (!manualPickMode || ev.button !== 0) return;
             const target = ev.target;
-            if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #underground-elevator, .underground-elevator, [class*="underground"]')) {
+            if (target && target.closest && target.closest('#gh-manual-loc-dock, #gh-manual-loc-banner, #gh-manual-loc-ctx, #gh-focus-clear-btn, .gh-filter-star-btn, #underground-elevator, .underground-elevator, [class*="underground"]')) {
                 return;
             }
             const mapEl = target && target.closest ? target.closest('.leaflet-container') : null;
@@ -5693,6 +6094,39 @@
         }
     }
 
+    function _hasNonGhElementMutation(mutations, checkRemoved = false) {
+        if (!Array.isArray(mutations)) return true;
+        const isIgnoredEl = (node) => {
+            if (!node || node.nodeType !== 1) return true;
+            const id = typeof node.id === 'string' ? node.id : '';
+            if (id.startsWith('gh-')) return true;
+            const cl = node.classList;
+            if (cl) {
+                if (cl.contains('leaflet-tile') || cl.contains('leaflet-tile-container')) return true;
+                for (let k = 0; k < cl.length; k++) {
+                    if (cl[k].startsWith('gh-')) return true;
+                }
+            }
+            return false;
+        };
+        for (let i = 0; i < mutations.length; i++) {
+            const m = mutations[i];
+            if (!m) continue;
+            const added = m.addedNodes;
+            if (added) {
+                for (let j = 0; j < added.length; j++) {
+                    if (!isIgnoredEl(added[j])) return true;
+                }
+            }
+            if (checkRemoved && m.removedNodes) {
+                for (let j = 0; j < m.removedNodes.length; j++) {
+                    if (!isIgnoredEl(m.removedNodes[j])) return true;
+                }
+            }
+        }
+        return false;
+    }
+
     function installPopupNavigateObserver() {
         try {
             if (popupNavObserver || typeof MutationObserver !== 'function') return;
@@ -5700,7 +6134,8 @@
             // <-> Chasm) that tear down and recreate `.leaflet-popup-pane`.
             const root = document.body || document.documentElement;
             if (!root) return;
-            popupNavObserver = new MutationObserver(() => {
+            popupNavObserver = new MutationObserver((mutations) => {
+                if (!_hasNonGhElementMutation(mutations, false)) return;
                 // Fast O(1) bailout when no map popup is open or our button is already mounted.
                 const hasPopup = document.querySelector('.map-popup, .expand-popup, .leaflet-popup:not(.leaflet-popup-pane)');
                 if (!hasPopup) return;
@@ -7039,18 +7474,18 @@
         }
     }
 
-    function queryNearbyUncollectedPins(lat, lng, radius = 150, limit = 25) {
+    function queryNearbyUncollectedPins(lat, lng, radius = 150, limit = 25, preCollected = null) {
         try {
             if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
                 return [];
             }
             const r = (typeof radius === 'number' && radius > 0) ? radius : 150;
             const maxItems = (typeof limit === 'number' && limit > 0) ? Math.floor(limit) : 25;
-            const ctx = findMapContext();
+            const ctx = (preCollected && preCollected.ctx) ? preCollected.ctx : findMapContext();
             if (!ctx) return [];
 
-            const markedSet = _collectMarkedPinIds(ctx);
-            const lookup = _getMarkerMetaLookup(ctx);
+            const markedSet = (preCollected && preCollected.markedSet) ? preCollected.markedSet : _collectMarkedPinIds(ctx);
+            const lookup = (preCollected && preCollected.lookup) ? preCollected.lookup : _getMarkerMetaLookup(ctx);
             const results = [];
             const seenKeys = new Set();
 
@@ -7099,7 +7534,9 @@
 
             // HoYoLAB clusters pins (MarkerCluster): the icon-layer tree holds CLUSTERS at low zoom,
             // whose centroid is not a real pin. Read the individual markers from the cluster group.
-            const individual = _collectIndividualMarkers(ctx);
+            const individual = (preCollected && Array.isArray(preCollected.individual))
+                ? preCollected.individual
+                : _collectIndividualMarkers(ctx);
             const curMapId = getCurrentWebMapId();
             if (individual.length > 0) {
                 for (const m of individual) {
@@ -7170,6 +7607,329 @@
         }
     }
 
+    let activeFocusKeys = new Set();
+    let loadedFocusMapId = null;
+    let isSyncingFocusStars = false;
+    let focusPanelObserver = null;
+    let focusPanelObservedEl = null;
+    let focusPanelObserverTimer = null;
+
+    function _focusStorageKey(mapId) {
+        return `gh_focus_keys_v1:${Number(mapId) || 2}`;
+    }
+
+    function _ensureFocusKeysLoaded(mapId) {
+        const mid = Number(mapId) || 2;
+        if (loadedFocusMapId === mid) return;
+        loadedFocusMapId = mid;
+        activeFocusKeys = new Set();
+        try {
+            const raw = sessionStorage.getItem(_focusStorageKey(mid));
+            if (raw) {
+                const parsed = JSON.parse(raw);
+                if (Array.isArray(parsed)) {
+                    for (const k of parsed) {
+                        if (typeof k === 'string' && k.trim() && k.trim().length <= 64) {
+                            activeFocusKeys.add(k.trim().toLowerCase());
+                        }
+                        if (activeFocusKeys.size >= 256) break;
+                    }
+                }
+            }
+        } catch (e) {}
+    }
+
+    function _persistFocusKeys(mapId) {
+        try {
+            sessionStorage.setItem(_focusStorageKey(mapId), JSON.stringify(Array.from(activeFocusKeys)));
+        } catch (e) {}
+    }
+
+    function _getVisibleFocusCategories(ctx, mapId) {
+        const out = [];
+        const seen = new Set();
+        try {
+            const fpVm = resolveFilterPanelVm(ctx);
+            const flatCfg = _getFilterPanelFlatConfig(fpVm);
+            if (!flatCfg || flatCfg.length === 0) return out;
+            const selectedIds = _collectSelectedMarkerIds(fpVm);
+            for (let i = 0; i < flatCfg.length; i++) {
+                const entry = flatCfg[i];
+                if (!_isFilterEntryVisible(entry, selectedIds)) continue;
+                const rawId = entry && entry.id !== undefined && entry.id !== null ? String(entry.id).trim() : '';
+                if (!rawId) continue;
+                const numId = Number(rawId);
+                if (Number.isFinite(numId) && (numId === 2 || numId === 3 || numId === 154 || numId === 85)) continue;
+                const key = `id:${rawId.toLowerCase()}`;
+                if (seen.has(key)) continue;
+                seen.add(key);
+                const rawName = String(entry.name || '').trim();
+                const locName = _labelNameFor(rawId, mapId) || rawName || rawId;
+                const iconCandidate = _labelIconFor(rawId, mapId) || String(entry.icon || '').trim();
+                const icon = iconCandidate.startsWith('https://') ? iconCandidate : '';
+                const baseIcon = icon ? icon.split('?')[0] : '';
+                out.push({ key, id: rawId, name: locName, rawName, icon, baseIcon });
+            }
+        } catch (e) {}
+        return out;
+    }
+
+    function _clearInjectedFocusStars() {
+        try {
+            document.querySelectorAll('.gh-filter-star-btn').forEach((el) => el.remove());
+            document.querySelectorAll('.gh-filter-item-focused').forEach((el) => el.classList.remove('gh-filter-item-focused'));
+        } catch (e) {}
+    }
+
+    function _pushFocusNearbyUpdate(mid) {
+        if (playerLastState && typeof playerLastState.lat === 'number' && typeof playerLastState.lng === 'number') {
+            pushNearbyPinsToServer(
+                playerLastState.lat,
+                playerLastState.lng,
+                mid,
+                playerLastState.floor_id !== undefined ? playerLastState.floor_id : (playerLastState.floor_short || null),
+                { force: true, userInitiated: true }
+            );
+        }
+    }
+
+    function _toggleFocusKey(catKey, mapId) {
+        if (!catKey) return;
+        const mid = Number(mapId) || getCurrentWebMapId();
+        _ensureFocusKeysLoaded(mid);
+        if (activeFocusKeys.has(catKey)) {
+            activeFocusKeys.delete(catKey);
+        } else if (activeFocusKeys.size < 256) {
+            activeFocusKeys.add(catKey);
+        }
+        _persistFocusKeys(mid);
+        renderFocusStars(findMapContext(), mid);
+        _pushFocusNearbyUpdate(mid);
+    }
+
+    function _clearAllFocusKeys(mapId) {
+        const mid = Number(mapId) || getCurrentWebMapId();
+        _ensureFocusKeysLoaded(mid);
+        if (activeFocusKeys.size === 0) return;
+        activeFocusKeys.clear();
+        _persistFocusKeys(mid);
+        renderFocusStars(findMapContext(), mid);
+        _pushFocusNearbyUpdate(mid);
+    }
+
+    function _syncFocusClearBadge(mid, inRoute) {
+        try {
+            let btn = document.getElementById('gh-focus-clear-btn');
+            const dock = document.getElementById('gh-manual-loc-dock');
+            if (!btn && dock) {
+                btn = document.createElement('button');
+                btn.id = 'gh-focus-clear-btn';
+                btn.type = 'button';
+                btn.addEventListener('click', (evt) => {
+                    evt.preventDefault();
+                    evt.stopPropagation();
+                    if (typeof evt.stopImmediatePropagation === 'function') evt.stopImmediatePropagation();
+                    _clearAllFocusKeys(getCurrentWebMapId());
+                });
+                dock.appendChild(btn);
+            }
+            if (!btn) return;
+            const count = (!inRoute && activeFocusKeys) ? activeFocusKeys.size : 0;
+            if (count > 0) {
+                btn.textContent = `★ ${count} ×`;
+                btn.title = tr('page.focus.clear_title', { count });
+                btn.style.display = 'inline-flex';
+            } else {
+                btn.style.display = 'none';
+            }
+        } catch (e) {}
+    }
+
+    function _attachFocusPanelObserver(fpEl) {
+        if (!fpEl || typeof MutationObserver !== 'function') return;
+        if (focusPanelObservedEl === fpEl && focusPanelObserver) return;
+        if (focusPanelObserver) {
+            try { focusPanelObserver.disconnect(); } catch (e) {}
+            focusPanelObserver = null;
+        }
+        focusPanelObservedEl = fpEl;
+        focusPanelObserver = new MutationObserver(() => {
+            if (isSyncingFocusStars) return;
+            if (focusPanelObserverTimer) clearTimeout(focusPanelObserverTimer);
+            focusPanelObserverTimer = setTimeout(() => {
+                focusPanelObserverTimer = null;
+                renderFocusStars(findMapContext(), getCurrentWebMapId());
+            }, 80);
+        });
+        focusPanelObserver.observe(fpEl, {
+            childList: true,
+            subtree: true,
+            attributes: true,
+            attributeFilter: ['class'],
+        });
+    }
+
+    function _mountFocusStarButton(hostEl, catKey, isRail, mid) {
+        const isActive = activeFocusKeys.has(catKey);
+        let btn = hostEl.querySelector(':scope > .gh-filter-star-btn');
+        if (!btn) {
+            btn = document.createElement('button');
+            btn.type = 'button';
+            btn.className = 'gh-filter-star-btn' + (isRail ? ' gh-filter-star-btn--rail' : '');
+            const block = (ev) => {
+                ev.preventDefault();
+                ev.stopPropagation();
+                if (typeof ev.stopImmediatePropagation === 'function') ev.stopImmediatePropagation();
+            };
+            btn.addEventListener('pointerdown', block, true);
+            btn.addEventListener('mousedown', block, true);
+            btn.addEventListener('click', (ev) => {
+                block(ev);
+                _toggleFocusKey(btn.dataset.ghFocusKey, btn.dataset.ghFocusMapId || mid);
+            });
+            hostEl.appendChild(btn);
+        }
+        btn.dataset.ghFocusKey = catKey;
+        btn.dataset.ghFocusMapId = String(mid);
+        btn.classList.toggle('is-active', isActive);
+        btn.classList.toggle('gh-filter-star-btn--rail', Boolean(isRail));
+        btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+        const tip = isActive ? tr('page.focus.star_remove') : tr('page.focus.star_add');
+        btn.setAttribute('title', tip);
+        btn.setAttribute('aria-label', tip);
+        btn.textContent = isActive ? '★' : '☆';
+    }
+
+    function renderFocusStars(ctx, mapId) {
+        if (isSyncingFocusStars) return;
+        isSyncingFocusStars = true;
+        try {
+            const mid = Number(mapId) || getCurrentWebMapId();
+            _ensureFocusKeysLoaded(mid);
+            const inRoute = _isHoyolabRouteDetailActive(ctx) || Boolean(activeWebRoute && activeWebRoute.active);
+            const cats = inRoute ? [] : _getVisibleFocusCategories(ctx, mid);
+            if (!inRoute && cats.length > 0 && activeFocusKeys.size > 0) {
+                const validKeys = new Set(cats.map((c) => c.key));
+                let pruned = false;
+                for (const k of Array.from(activeFocusKeys)) {
+                    if (!validKeys.has(k)) {
+                        activeFocusKeys.delete(k);
+                        pruned = true;
+                    }
+                }
+                if (pruned) _persistFocusKeys(mid);
+            }
+            const fpEl = document.querySelector('.filter-panel');
+            if (fpEl) _attachFocusPanelObserver(fpEl);
+
+            const eligible = !inRoute && cats.length >= 2;
+            if (!eligible) {
+                _clearInjectedFocusStars();
+                _syncFocusClearBadge(mid, true);
+                return;
+            }
+            injectThemeStyles();
+
+            const byKey = new Map();
+            const byNameAndIcon = new Map();
+            const byName = new Map();
+            const nameCounts = new Map();
+            const byIcon = new Map();
+            const iconCounts = new Map();
+            for (const cat of cats) {
+                byKey.set(cat.key, cat);
+                const names = new Set();
+                if (cat.name) names.add(cat.name.trim().toLowerCase());
+                if (cat.rawName) names.add(cat.rawName.trim().toLowerCase());
+                for (const nm of names) {
+                    nameCounts.set(nm, (nameCounts.get(nm) || 0) + 1);
+                    if (!byName.has(nm)) byName.set(nm, cat);
+                    if (cat.baseIcon) byNameAndIcon.set(`${nm}|${cat.baseIcon}`, cat);
+                }
+                if (cat.baseIcon) {
+                    iconCounts.set(cat.baseIcon, (iconCounts.get(cat.baseIcon) || 0) + 1);
+                    if (!byIcon.has(cat.baseIcon)) byIcon.set(cat.baseIcon, cat);
+                }
+            }
+            const resolveUniqueName = (nm) => (nm && nameCounts.get(nm) === 1 ? byName.get(nm) : null);
+            const resolveUniqueIcon = (ico) => (ico && iconCounts.get(ico) === 1 ? byIcon.get(ico) : null);
+
+            if (fpEl) {
+                const items = fpEl.querySelectorAll('.filter-item');
+                for (let i = 0; i < items.length; i++) {
+                    const el = items[i];
+                    const imgBox = el.querySelector('.filter-item__img') || el;
+                    if (!el.classList.contains('filter-item--selected')) {
+                        const oldBtn = imgBox.querySelector(':scope > .gh-filter-star-btn');
+                        if (oldBtn) oldBtn.remove();
+                        imgBox.classList.remove('gh-filter-item-focused');
+                        continue;
+                    }
+                    const titleRaw = (el.getAttribute('title') || '').trim();
+                    const textEl = el.querySelector('.filter-item__text');
+                    const textRaw = textEl ? (textEl.textContent || '').trim() : '';
+                    const nm = (titleRaw || textRaw).toLowerCase();
+                    const picEl = el.querySelector('img.filter-item__img-pic') || el.querySelector('img');
+                    const baseSrc = picEl && picEl.src ? String(picEl.src).split('?')[0] : '';
+                    let cat = null;
+                    if (nm && baseSrc) cat = byNameAndIcon.get(`${nm}|${baseSrc}`) || null;
+                    if (!cat && textRaw && baseSrc) cat = byNameAndIcon.get(`${textRaw.toLowerCase()}|${baseSrc}`) || null;
+                    if (!cat) cat = resolveUniqueName(nm) || resolveUniqueName(textRaw.toLowerCase()) || resolveUniqueIcon(baseSrc) || null;
+                    if (!cat) {
+                        const oldBtn = imgBox.querySelector(':scope > .gh-filter-star-btn');
+                        if (oldBtn) oldBtn.remove();
+                        imgBox.classList.remove('gh-filter-item-focused');
+                        continue;
+                    }
+                    _mountFocusStarButton(imgBox, cat.key, false, mid);
+                    imgBox.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+                }
+            }
+
+            const fpVm = resolveFilterPanelVm(ctx);
+            const selectedTypes = fpVm && Array.isArray(fpVm.selectedMarkerTypes) ? fpVm.selectedMarkerTypes : null;
+            const cartItems = document.querySelectorAll('.filter-panel__cart .cart__item, .cart .cart__item');
+            for (let i = 0; i < cartItems.length; i++) {
+                const cEl = cartItems[i];
+                const picEl = cEl.querySelector('img.cart__item-pic') || cEl.querySelector('img');
+                const baseSrc = picEl && picEl.src ? String(picEl.src).split('?')[0] : '';
+                let cat = null;
+                if (selectedTypes && cartItems.length === selectedTypes.length) {
+                    const st = selectedTypes[i];
+                    const stIcon = st && typeof st.icon === 'string' ? st.icon.split('?')[0] : '';
+                    if (st && st.id !== undefined && st.id !== null && (!stIcon || !baseSrc || stIcon === baseSrc)) {
+                        cat = byKey.get(`id:${String(st.id).trim().toLowerCase()}`) || null;
+                    }
+                }
+                if (!cat) cat = resolveUniqueIcon(baseSrc);
+                if (!cat) {
+                    const oldBtn = cEl.querySelector(':scope > .gh-filter-star-btn');
+                    if (oldBtn) oldBtn.remove();
+                    cEl.classList.remove('gh-filter-item-focused');
+                    continue;
+                }
+                _mountFocusStarButton(cEl, cat.key, true, mid);
+                cEl.classList.toggle('gh-filter-item-focused', activeFocusKeys.has(cat.key));
+            }
+
+            _syncFocusClearBadge(mid, false);
+        } catch (e) {
+        } finally {
+            isSyncingFocusStars = false;
+        }
+    }
+
+    function _pinMatchesFocusSet(pin, focusSet) {
+        if (!focusSet || focusSet.size === 0) return true;
+        const lid = pin.label_id ?? pin.labelId;
+        if (lid !== null && lid !== undefined && Number(lid) > 0) {
+            if (focusSet.has(`id:${String(lid).trim().toLowerCase()}`)) return true;
+        }
+        const cat = String(pin.label_name || pin.category || '').trim().toLowerCase();
+        if (cat && (focusSet.has(cat) || focusSet.has(`cat:${cat}`))) return true;
+        return false;
+    }
+
     function pushNearbyPinsToServer(lat, lng, mapId = null, floorId = null, opts = {}) {
         try {
             if (typeof lat !== 'number' || !Number.isFinite(lat) || typeof lng !== 'number' || !Number.isFinite(lng)) {
@@ -7209,6 +7969,7 @@
 
             _ensureLabelNames(resolvedMapId);
             const curCtxForSig = findMapContext();
+            renderFocusStars(curCtxForSig, resolvedMapId);
             const inRouteDetail = _isHoyolabRouteDetailActive(curCtxForSig);
             const curCatSig = _getEnabledCategorySignature(curCtxForSig, resolvedMapId);
             let autoFilterChanged = false;
@@ -7219,19 +7980,63 @@
             const filterChanged = Boolean(((opts && opts.filterChanged) && !inRouteDetail) || autoFilterChanged);
 
             const bridge = window.__GH_BRIDGE__;
-            const nearbyRaw = (bridge && typeof bridge.queryNearbyUncollectedPins === 'function')
-                ? bridge.queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT)
-                : queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT);
+            const canReuseCollected = Boolean(
+                curCtxForSig &&
+                curCtxForSig.map &&
+                (!bridge || typeof bridge.queryNearbyUncollectedPins !== 'function' || bridge.queryNearbyUncollectedPins === queryNearbyUncollectedPins)
+            );
+            const preCollected = canReuseCollected
+                ? {
+                    ctx: curCtxForSig,
+                    markedSet: _collectMarkedPinIds(curCtxForSig),
+                    lookup: _getMarkerMetaLookup(curCtxForSig),
+                    individual: _collectIndividualMarkers(curCtxForSig)
+                }
+                : null;
 
-            const nearbyList = Array.isArray(nearbyRaw) ? nearbyRaw.slice(0, NEARBY_QUERY_LIMIT) : [];
-            // Radius actually covered: a full list stops at its farthest pin, not at the query radius
+            let nearbyList = [];
             let coverageRadius = NEARBY_QUERY_RADIUS;
-            if (nearbyList.length >= NEARBY_QUERY_LIMIT) {
-                const last = nearbyList[nearbyList.length - 1];
-                const lastDist = (last && typeof last.distance === 'number')
-                    ? last.distance
-                    : Math.hypot(Number(last.lat) - lat, Number(last.lng) - lng);
-                if (Number.isFinite(lastDist)) coverageRadius = Math.min(NEARBY_QUERY_RADIUS, lastDist);
+            const hasActiveFocus = !inRouteDetail && activeFocusKeys.size > 0;
+            if (hasActiveFocus && canReuseCollected) {
+                // Anti-starvation split: 20 nearest focused pins (r=1500) + 20 nearest secondary pins (r=260).
+                const widePool = queryNearbyUncollectedPins(lat, lng, 1500, 400, preCollected);
+                const focused = [];
+                const secondary = [];
+                for (let i = 0; i < widePool.length; i++) {
+                    const p = widePool[i];
+                    if (_pinMatchesFocusSet(p, activeFocusKeys)) {
+                        if (focused.length < 20) focused.push(p);
+                    } else if (p.distance <= NEARBY_QUERY_RADIUS && secondary.length < 20) {
+                        secondary.push(p);
+                    }
+                    if (focused.length >= 20 && secondary.length >= 20) break;
+                }
+                const seenIds = new Set();
+                for (const p of focused.concat(secondary)) {
+                    const key = p.id !== null && p.id !== undefined ? `id:${p.id}` : `${p.lat.toFixed(2)},${p.lng.toFixed(2)}`;
+                    if (seenIds.has(key)) continue;
+                    seenIds.add(key);
+                    nearbyList.push(p);
+                }
+                if (secondary.length >= 20) {
+                    const lastSec = secondary[secondary.length - 1];
+                    if (lastSec && Number.isFinite(lastSec.distance)) {
+                        coverageRadius = Math.min(NEARBY_QUERY_RADIUS, lastSec.distance);
+                    }
+                }
+            } else {
+                const nearbyRaw = (bridge && typeof bridge.queryNearbyUncollectedPins === 'function')
+                    ? bridge.queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT)
+                    : queryNearbyUncollectedPins(lat, lng, NEARBY_QUERY_RADIUS, NEARBY_QUERY_LIMIT, preCollected);
+                nearbyList = Array.isArray(nearbyRaw) ? nearbyRaw.slice(0, NEARBY_QUERY_LIMIT) : [];
+                // Radius actually covered: a full list stops at its farthest pin, not at the query radius
+                if (nearbyList.length >= NEARBY_QUERY_LIMIT) {
+                    const last = nearbyList[nearbyList.length - 1];
+                    const lastDist = (last && typeof last.distance === 'number')
+                        ? last.distance
+                        : Math.hypot(Number(last.lat) - lat, Number(last.lng) - lng);
+                    if (Number.isFinite(lastDist)) coverageRadius = Math.min(NEARBY_QUERY_RADIUS, lastDist);
+                }
             }
 
             const pins = nearbyList.map((p) => ({
@@ -7261,6 +8066,7 @@
                     tab_focused: typeof document.hasFocus === 'function' ? Boolean(document.hasFocus()) : false,
                     user_initiated: userInitiated,
                     filter_changed: filterChanged,
+                    focus_keys: inRouteDetail ? [] : Array.from(activeFocusKeys),
                     lat,
                     lng,
                     map_id: resolvedMapId,
@@ -7269,7 +8075,7 @@
                     pins
                 }
             }).catch(() => {});
-            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated);
+            pushLanPinsSnapshot(curCtxForSig, resolvedMapId, force || filterChanged, userInitiated, preCollected);
             return true;
         } catch (e) {
             return false;
@@ -7350,7 +8156,7 @@
         }
     }
 
-    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false) {
+    function pushLanPinsSnapshot(ctx, mapId = null, force = false, userInitiated = false, preCollected = null) {
         try {
             const curCtx = ctx || findMapContext();
             if (!curCtx || !curCtx.map) return false;
@@ -7365,19 +8171,19 @@
             const inRouteDetail = _isHoyolabRouteDetailActive(curCtx);
             const fpVm = resolveFilterPanelVm(curCtx);
             const hasAuthoritativeFlatCfg = Boolean(fpVm && _getFilterPanelFlatConfig(fpVm));
-            let markers = _collectIndividualMarkers(curCtx);
+            const hasPre = Boolean(preCollected && preCollected.ctx === curCtx);
+            let markers = hasPre ? preCollected.individual : _collectIndividualMarkers(curCtx);
             if (!hasAuthoritativeFlatCfg && markers.length === 0) {
                 markers = _collectAllCandidateMarkers(curCtx);
             }
 
-            const markedSet = _collectMarkedPinIds(curCtx);
+            const markedSet = hasPre ? preCollected.markedSet : _collectMarkedPinIds(curCtx);
             let entries = null;
+            let hasFreshRawMarkers = false;
             if (markers && markers.length > 0) {
-                const lookup = _getMarkerMetaLookup(curCtx);
+                const lookup = hasPre ? preCollected.lookup : _getMarkerMetaLookup(curCtx);
                 entries = _extractRichMarkerEntries(curCtx, markers, markedSet, lookup);
-                if (!inRouteDetail && entries.length > 0) {
-                    preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
-                }
+                hasFreshRawMarkers = true;
             } else if (inRouteDetail) {
                 const snap = preRoutePinSnapshotByMap.get(resolvedMapId);
                 if (Array.isArray(snap) && snap.length > 0) {
@@ -7408,14 +8214,39 @@
                 const center = hasPlayer
                     ? playerLastState
                     : ((typeof curCtx.map.getCenter === 'function' && curCtx.map.getCenter()) || { lat: 0, lng: 0 });
-                entries.sort((a, b) =>
-                    Math.hypot(a.lat - center.lat, a.lng - center.lng) -
-                    Math.hypot(b.lat - center.lat, b.lng - center.lng)
-                );
-                entries.length = 2000;
+                const cLat = center.lat;
+                const cLng = center.lng;
+                const ranked = new Array(entries.length);
+                for (let i = 0; i < entries.length; i++) {
+                    const e = entries[i];
+                    ranked[i] = { e, d2: (e.lat - cLat) ** 2 + (e.lng - cLng) ** 2 };
+                }
+                ranked.sort((a, b) => a.d2 - b.d2);
+                entries = new Array(2000);
+                for (let i = 0; i < 2000; i++) {
+                    entries[i] = ranked[i].e;
+                }
             }
 
             let markedCount = 0;
+            for (let i = 0; i < entries.length; i++) {
+                if (entries[i].marked) markedCount++;
+            }
+            const firstId = entries.length > 0 ? entries[0].id : '';
+            const lastId = entries.length > 0 ? entries[entries.length - 1].id : '';
+            const langTag = typeof _ghHoyolabApiLang === 'function' ? _ghHoyolabApiLang() : '';
+            const fp = `${langTag}:${resolvedMapId}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
+            if (!force && fp === lastLanPinsFp) {
+                if (hasFreshRawMarkers && !inRouteDetail && entries.length > 0 && !preRoutePinSnapshotByMap.has(resolvedMapId)) {
+                    preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
+                }
+                lastLanPinsTs = now;
+                return false;
+            }
+            if (hasFreshRawMarkers && !inRouteDetail && entries.length > 0) {
+                preRoutePinSnapshotByMap.set(resolvedMapId, entries.map((item) => ({ ...item })));
+            }
+
             const names = [];
             const nameIdxMap = new Map();
             const iconUrls = [];
@@ -7425,7 +8256,6 @@
 
             for (let i = 0; i < entries.length; i++) {
                 const e = entries[i];
-                if (e.marked) markedCount++;
                 let nIdx = nameIdxMap.get(e.name);
                 if (nIdx === undefined) {
                     nIdx = names.length;
@@ -7453,16 +8283,6 @@
                 pins[i] = [e.id, e.lat, e.lng, e.labelId, e.floorId, e.marked, nIdx, e.isUg, e.iconSign, e.zLevel, iIdx];
             }
 
-            const firstId = entries.length > 0 ? entries[0].id : '';
-            const lastId = entries.length > 0 ? entries[entries.length - 1].id : '';
-            const langTag = typeof _ghHoyolabApiLang === 'function' ? _ghHoyolabApiLang() : '';
-            const fp = `${langTag}:${resolvedMapId}:${entries.length}:${markedCount}:${firstId}:${lastId}`;
-            if (!force && fp === lastLanPinsFp) {
-                lastLanPinsTs = now;
-                return false;
-            }
-
-            lastLanPinsFp = fp;
             lastLanPinsTs = now;
             const categories = Array.from(catMap.values()).sort((a, b) => b.count - a.count || a.id - b.id);
             extRequest('/lan_pins', {
@@ -8562,7 +9382,36 @@
                 ? tr('page.route.drawer_disabled_tag')
                 : (isDone ? `${sDone}/${sTotal} ✓` : `${sDone}/${sTotal}`);
 
-            row.append(chk, dot, badge, nameEl, progEl);
+            const completedAt = Number((sec && sec.last_completed_at_ms) || 0);
+            let ageEl = null;
+            if (completedAt > 0 && Number.isFinite(completedAt)) {
+                const ageMs = Math.max(0, Date.now() - completedAt);
+                const label = ageMs < 3600000
+                    ? tr('page.route.age_min', { n: Math.max(1, Math.floor(ageMs / 60000)) })
+                    : (ageMs < 72 * 3600000
+                        ? tr('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
+                        : tr('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
+                ageEl = document.createElement('span');
+                const respawnHrs = Number(routeStatus.respawn_hours) > 0
+                    ? Number(routeStatus.respawn_hours)
+                    : (/artifact|investigation|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/i.test(String(routeStatus.title || '')) ? 12
+                        : (/mora|elite|monster|quái|锄地|精英|摩拉|モラ|мора/i.test(String(routeStatus.title || '')) ? 24
+                            : (/mineral|crystal|ore|quặng|khoáng|矿|水晶|鉱石|руда/i.test(String(routeStatus.title || '')) ? 72 : 48)));
+                ageEl.className = 'gh-drawer-age'
+                    + (routeStatus.is_repeatable_farm && ageMs >= respawnHrs * 3600000 ? ' is-respawned' : '');
+                ageEl.textContent = label;
+                try {
+                    ageEl.title = tr('page.route.last_completed_title', {
+                        time: new Date(completedAt).toLocaleString(),
+                    });
+                } catch (_) {
+                    ageEl.title = label;
+                }
+            }
+
+            row.append(chk, dot, badge, nameEl);
+            if (ageEl) row.append(ageEl);
+            row.append(progEl);
             if (sDone > 0) {
                 const secResetBtn = document.createElement('button');
                 secResetBtn.type = 'button';
@@ -10051,7 +10900,7 @@
         if (!routeDetailObserver && typeof MutationObserver === 'function') {
             const root = document.body || document.documentElement;
             if (root) {
-                routeDetailObserver = new MutationObserver(() => {
+                const syncRouteDetailDom = () => {
                     try {
                         const detailEl = document.querySelector('.route-detail');
                         if (!detailEl) {
@@ -10080,6 +10929,14 @@
                             scheduleRouteDomCapture({ force: false, silent: true });
                         }
                     } catch (e) {}
+                };
+                routeDetailObserver = new MutationObserver((mutations) => {
+                    if (!_hasNonGhElementMutation(mutations, true)) return;
+                    if (routeDetailObserverTimer) clearTimeout(routeDetailObserverTimer);
+                    routeDetailObserverTimer = setTimeout(() => {
+                        routeDetailObserverTimer = null;
+                        syncRouteDetailDom();
+                    }, 60);
                 });
                 routeDetailObserver.observe(root, { childList: true, subtree: true });
             }
@@ -10447,6 +11304,9 @@
                 }, 600);
                 return;
             }
+            if (ev && ev.target && ev.target.closest && ev.target.closest('.gh-filter-star-btn, #gh-focus-clear-btn')) {
+                return;
+            }
             const filterTarget = ev.target && ev.target.closest
                 ? ev.target.closest('.filter-panel, [class*="filter-item"], [class*="label-item"], [class*="category-item"], [class*="selected-labels"]')
                 : null;
@@ -10459,6 +11319,7 @@
     document.addEventListener('click', onDocClick, true);
     window.__gh_teardown = () => {
         try { window.__ghOnHoyolabRouteApi = null; } catch (e) {}
+        cachedMapCtx = null;
         lastOpenedPopupRef = null;
         lastEnabledCatSig = null;
         preRoutePinSnapshotByMap.clear();
@@ -10493,6 +11354,10 @@
                 routeDetailObserver.disconnect();
                 routeDetailObserver = null;
             }
+            if (routeDetailObserverTimer) {
+                clearTimeout(routeDetailObserverTimer);
+                routeDetailObserverTimer = null;
+            }
             if (routeHashChangeHandler) {
                 window.removeEventListener('hashchange', routeHashChangeHandler);
                 routeHashChangeHandler = null;
@@ -10516,6 +11381,18 @@
             if (manualLocDockEl) { manualLocDockEl.remove(); manualLocDockEl = null; }
             if (manualLocBannerEl) { manualLocBannerEl.remove(); manualLocBannerEl = null; }
             if (manualLocCtxEl) { manualLocCtxEl.remove(); manualLocCtxEl = null; }
+            if (focusPanelObserver) {
+                focusPanelObserver.disconnect();
+                focusPanelObserver = null;
+                focusPanelObservedEl = null;
+            }
+            if (focusPanelObserverTimer) {
+                clearTimeout(focusPanelObserverTimer);
+                focusPanelObserverTimer = null;
+            }
+            _clearInjectedFocusStars();
+            const focusClearEl = document.getElementById('gh-focus-clear-btn');
+            if (focusClearEl) focusClearEl.remove();
         } catch (e) {}
         try {
             _clearPendingRouteFit();

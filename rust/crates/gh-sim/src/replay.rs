@@ -848,26 +848,30 @@ fn build_offline_replay_state_with_ocr_cache(
         paths: paths.clone(),
         config_path: paths.config_path.clone(),
         config: config_arc,
+        config_gen: AtomicU64::new(0),
         cli_port: None,
         cli_lan_port: None,
         disk_ports: Mutex::new((cfg.ws_port, cfg.lan_companion_port)),
         config_io_lock: Mutex::new(()),
         last_self_saved_mtime: Mutex::new(None),
         engine_active: AtomicBool::new(true),
+        engine_wake: tokio::sync::Notify::new(),
         anchor_seq: AtomicU64::new(0),
         engine_sync_chimed_seqs: Mutex::default(),
         game_state: Mutex::new(GameState::default()),
-        nav_state_snapshot: Mutex::new(None),
+        nav_diag_state: Mutex::new(None),
+        cached_hud_labels: Mutex::new(None),
         nav_controller: Mutex::new(nav_ctrl),
         route_state: Mutex::new(RouteState::default()),
+        radar_legs_gen: AtomicU64::new(0),
         nav_mark_confirm: Mutex::new(NavMarkConfirm::default()),
+        floor_cycle: Mutex::new(None),
         last_bcast_active_target_sig: Mutex::new(String::new()),
         last_connected_toast: Mutex::new(None),
         last_controller_toast: Mutex::new(None),
         last_active_input: AtomicU8::new(0),
         community_download_active: std::sync::atomic::AtomicUsize::new(0),
         tracker: Mutex::new(Some((stack.minimap_tracker, 0.0))),
-        locator: Some(Arc::clone(&stack.locator)),
         state_machine: Mutex::new(stack.state_machine),
         capturer: capturer_dyn,
         server,
@@ -886,9 +890,12 @@ fn build_offline_replay_state_with_ocr_cache(
         } else {
             None
         },
+        mmap_registrar: None,
         radar_map: Mutex::new(None),
         radar_active: AtomicBool::new(false),
         radar_pins: Mutex::new(None),
+        radar_pins_gen: AtomicU64::new(0),
+        radar_overlay_cache: Mutex::new(None),
         radar_nearby_coverage: Mutex::new(None),
         radar_screen_offset: gh_hud::layered::OFFSCREEN_TEST_OFFSET,
         pin_icon_cache: PinIconCache::new_offline(
@@ -911,10 +918,13 @@ fn build_offline_replay_state_with_ocr_cache(
         conflict_advisor: Arc::new(HotkeyConflictAdvisor::new()),
         guide_fetcher: PinGuideFetcher::new_offline(Arc::new(get_language)),
         label_catalog: offline_catalog,
-        maps_db: stack.maps_db,
+        live_assets: Arc::new(std::sync::RwLock::new(gh_app::state::LiveMapAssets {
+            locator: Some(Arc::clone(&stack.locator)),
+            maps_db: stack.maps_db,
+            hd_provider: stack.hd_provider,
+            ug_provider: stack.ug_provider,
+        })),
         affine_registry: PerMapAffineRegistry::new(),
-        hd_provider: stack.hd_provider,
-        ug_provider: stack.ug_provider,
         minimap_recorder: Mutex::new(None),
         session_recorder: Mutex::new(None),
         minimap_ring,
@@ -1441,8 +1451,8 @@ impl Drop for ReplayStateCleanupGuard {
         self.0.hud_toast.close();
         self.0.mmap_overlay.close();
         self.0.capturer.close();
-        self.0.hd_provider.close();
-        self.0.ug_provider.close();
+        self.0.hd_provider().close();
+        self.0.ug_provider().close();
         self.0.audio.close();
         self.0.guide_fetcher.stop();
     }
@@ -1675,9 +1685,9 @@ fn run_replay_attempt(
         std::fs::create_dir_all(rdir)
             .map_err(|e| format!("failed to create render-out dir {}: {e}", rdir.display()))?;
         let assets: Arc<dyn RadarAssetSource> = Arc::new(OfflineRadarAssets {
-            maps_db: Arc::clone(&state.maps_db),
-            hd_provider: Arc::clone(&state.hd_provider),
-            ug_provider: Arc::clone(&state.ug_provider),
+            maps_db: state.maps_db(),
+            hd_provider: state.hd_provider(),
+            ug_provider: state.ug_provider(),
         });
         Some(HeadlessRadarRenderer::new(assets))
     } else {
@@ -1990,9 +2000,9 @@ fn run_replay_attempt(
                     .or_else(|| session_icons.is_dir().then_some(session_icons));
                 let radar_assets: Arc<dyn RadarAssetSource> = Arc::new(VideoRadarAssets::new(
                     OfflineRadarAssets {
-                        maps_db: Arc::clone(&state.maps_db),
-                        hd_provider: Arc::clone(&state.hd_provider),
-                        ug_provider: Arc::clone(&state.ug_provider),
+                        maps_db: state.maps_db(),
+                        hd_provider: state.hd_provider(),
+                        ug_provider: state.ug_provider(),
                     },
                     icon_dir,
                 ));
@@ -2194,7 +2204,7 @@ fn run_replay_attempt(
         // Execute the exact shared production post-tick state machine (pending_verify,
         // gate_reject_streak, hdr_clip_streak, apply_map_m_anchor, nav_controller, etc.).
         let locate_res = if let Some(loc_kind) = prepare_tick_locate(&mut rt, &cfg_snap, &out)
-            && let Some(ref loc) = state.locator
+            && let Some(ref loc) = state.locator()
             && let Some(ref full_frame) = out.full_frame
         {
             let slider_hint = out.step_res.as_ref().and_then(|s| s.check.slider_res.as_ref());
@@ -2415,8 +2425,8 @@ fn run_replay_attempt(
             tile_cache_disk_loads: tc_stats.disk_loads,
             tile_cache_provider_loads: tc_stats.provider_loads,
             tile_cache_lru_hits: tc_stats.hits,
-            hd_provider_disk_hits: state.hd_provider.disk_hits(),
-            hd_downloads: state.hd_provider.downloads(),
+            hd_provider_disk_hits: state.hd_provider().disk_hits(),
+            hd_downloads: state.hd_provider().downloads(),
             relocator_ready,
         },
         capture_coverage: capturer.stats(),
@@ -2981,7 +2991,7 @@ mod tests {
                 paimon_cache_path: rec_sandbox.join("paimon.npz"),
                 data_dir: data_dir.clone(),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&rec_state.maps_db),
+                maps_db: rec_state.maps_db(),
                 max_queue: 16,
             },
             None,
@@ -3147,8 +3157,8 @@ mod tests {
         rec_state.hud_toast.close();
         rec_state.mmap_overlay.close();
         rec_state.capturer.close();
-        rec_state.hd_provider.close();
-        rec_state.ug_provider.close();
+        rec_state.hd_provider().close();
+        rec_state.ug_provider().close();
         rec_state.audio.close();
         rec_state.guide_fetcher.stop();
 
@@ -3454,7 +3464,7 @@ mod tests {
                 paimon_cache_path: rec_sandbox.join("paimon.npz"),
                 data_dir: data_dir.clone(),
                 data_source: "dev".to_owned(),
-                maps_db: Arc::clone(&rec_state.maps_db),
+                maps_db: rec_state.maps_db(),
                 max_queue: 16,
             },
             None,
@@ -3918,9 +3928,9 @@ mod tests {
             &layout,
             Arc::new(VideoRadarAssets::new(
                 OfflineRadarAssets {
-                    maps_db: Arc::clone(&state.maps_db),
-                    hd_provider: Arc::clone(&state.hd_provider),
-                    ug_provider: Arc::clone(&state.ug_provider),
+                    maps_db: state.maps_db(),
+                    hd_provider: state.hd_provider(),
+                    ug_provider: state.ug_provider(),
                 },
                 Some(icon_dir),
             )),

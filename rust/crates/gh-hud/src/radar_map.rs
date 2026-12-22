@@ -29,7 +29,9 @@ use gh_core::config::{
 use gh_core::frame::RectI32;
 use gh_core::multimap::{FloorOverlayRecord, MultimapDb};
 use gh_core::ui_layout::compute_ui_layout;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::{self, JoinHandle};
@@ -48,10 +50,12 @@ pub const WM_APP_RADAR_ASSET_READY: u32 = WM_APP + 44;
 
 pub const TIMER_ID_RADAR_ANIM: usize = 301;
 pub const TIMER_ID_RADAR_LEASE: usize = 302;
+pub const TIMER_ID_RADAR_PERSIST: usize = 303;
 
 pub const RADAR_ANIM_TICK_MS: u32 = 16;
 pub const RADAR_LEASE_MS: u64 = 400;
 const RADAR_LEASE_CHECK_MS: u32 = 140;
+const RADAR_PERSIST_DEBOUNCE_MS: u32 = 300;
 
 pub const RADAR_MIN_SIZE: (i32, i32) = (220, 200);
 pub const RADAR_MAX_SIZE: (i32, i32) = (960, 800);
@@ -82,6 +86,7 @@ const _: () = assert!(WM_APP_RADAR_EDIT != crate::layered::CAPTURE_AFFINITY_MSG)
 const _: () = assert!(WM_APP_RADAR_ASSET_READY != crate::layered::CAPTURE_AFFINITY_MSG);
 const _: () = assert!(TIMER_ID_RADAR_ANIM != crate::layered::TIMER_ID_WDA_REFRESH);
 const _: () = assert!(TIMER_ID_RADAR_LEASE != crate::layered::TIMER_ID_WDA_REFRESH);
+const _: () = assert!(TIMER_ID_RADAR_PERSIST != crate::layered::TIMER_ID_WDA_REFRESH);
 
 /// Compact pin entry parsed once from `/lan_pins` (zero JSON parsing on the 60 Hz render thread).
 #[derive(Debug, Clone, PartialEq)]
@@ -96,10 +101,11 @@ pub struct RadarPin {
     pub is_underground: bool,
     pub icon_sign: i32,
     pub z_level: i32,
+    pub category: String,
 }
 
 /// Default cyan RGBA color for legacy TSP route legs when no section color is provided.
-pub const DEFAULT_RADAR_ROUTE_COLOR: [u8; 4] = [56, 189, 248, 228];
+pub const DEFAULT_RADAR_ROUTE_COLOR: [u8; 4] = [126, 232, 255, 228];
 
 /// Route leg segment in world coordinates (`lat`/`lng` = `world_y`/`world_x`).
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +154,7 @@ pub struct RadarScene {
     pub floor_short: String,
     pub pins: Arc<Vec<RadarPin>>,
     pub excluded_ids: Arc<HashSet<String>>,
+    pub focus_keys: Arc<HashSet<String>>,
     pub target: Option<RadarTargetHint>,
     /// Suggested teleport waypoint for the active route section (highlighted just like M-Map).
     pub route_anchor: Option<RadarTargetHint>,
@@ -175,13 +182,29 @@ const PLACEHOLDER_MAP_ID: i32 = -1;
 #[derive(Debug, Clone)]
 enum RadarFrame {
     Hide,
-    Live(RadarScene),
+    Live(Arc<RadarScene>),
     /// Edit Mode without any scene: empty card plus a centre status line instead of the arrow.
-    Placeholder(RadarScene, String),
+    Placeholder(Arc<RadarScene>, String),
 }
 
-/// Picks the frame to draw. Outside Edit Mode only a fresh scene shows. In Edit Mode the Radar
-/// stays up whatever the tracker does: the last scene, stale or not, or else the placeholder card.
+/// Picks the frame to draw using `Arc::clone` instead of deep-cloning `RadarScene`.
+fn choose_radar_frame_arc(
+    scene: Option<&Arc<RadarScene>>,
+    scene_fresh: bool,
+    edit_mode: bool,
+    placeholder: Option<&RadarEditPlaceholder>,
+) -> RadarFrame {
+    match (scene, edit_mode) {
+        (Some(s), true) => RadarFrame::Live(Arc::clone(s)),
+        (Some(s), false) if scene_fresh => RadarFrame::Live(Arc::clone(s)),
+        (None, true) => placeholder.map_or(RadarFrame::Hide, |p| {
+            RadarFrame::Placeholder(Arc::new(placeholder_scene(p)), p.status.clone())
+        }),
+        _ => RadarFrame::Hide,
+    }
+}
+
+#[cfg(test)]
 fn choose_radar_frame(
     scene: Option<&RadarScene>,
     scene_fresh: bool,
@@ -189,10 +212,10 @@ fn choose_radar_frame(
     placeholder: Option<&RadarEditPlaceholder>,
 ) -> RadarFrame {
     match (scene, edit_mode) {
-        (Some(s), true) => RadarFrame::Live(s.clone()),
-        (Some(s), false) if scene_fresh => RadarFrame::Live(s.clone()),
+        (Some(s), true) => RadarFrame::Live(Arc::new(s.clone())),
+        (Some(s), false) if scene_fresh => RadarFrame::Live(Arc::new(s.clone())),
         (None, true) => placeholder.map_or(RadarFrame::Hide, |p| {
-            RadarFrame::Placeholder(placeholder_scene(p), p.status.clone())
+            RadarFrame::Placeholder(Arc::new(placeholder_scene(p)), p.status.clone())
         }),
         _ => RadarFrame::Hide,
     }
@@ -214,6 +237,7 @@ fn placeholder_scene(p: &RadarEditPlaceholder) -> RadarScene {
         floor_short: String::new(),
         pins: Arc::new(Vec::new()),
         excluded_ids: Arc::new(HashSet::new()),
+        focus_keys: Arc::new(HashSet::new()),
         target: None,
         route_anchor: None,
         route_legs: Arc::new(Vec::new()),
@@ -267,8 +291,11 @@ pub trait RadarAssetSource: Send + Sync + 'static {
 pub fn compute_default_radar_rect(game_rect: RectI32) -> RectI32 {
     let gw = game_rect.width.max(640) as f64;
     let gh = game_rect.height.max(480) as f64;
-    let w = (gw * 0.24).round().clamp(340.0, 560.0) as i32;
-    let h = (gh * 0.295).round().clamp(240.0, 395.0) as i32;
+    let s = (gh / 1080.0).clamp(1.0, 2.0);
+    let max_w = (560.0 * s).min(RADAR_MAX_SIZE.0 as f64);
+    let max_h = (395.0 * s).min(RADAR_MAX_SIZE.1 as f64);
+    let w = (gw * 0.24).round().clamp((340.0 * s).min(max_w), max_w) as i32;
+    let h = (gh * 0.295).round().clamp((240.0 * s).min(max_h), max_h) as i32;
     let margin_r = ((gh / 1080.0) * 10.0).round().clamp(6.0, 18.0) as i32;
     let margin_b = ((gh / 1080.0) * 4.0).round().clamp(2.0, 10.0) as i32;
     RectI32 {
@@ -366,6 +393,22 @@ pub fn radar_overlaps_cv_zones(radar_rect: RectI32, game_rect: RectI32) -> bool 
     false
 }
 
+/// North-Up world-to-screen projection using precomputed `scale_px_per_world = 2f64.powf(zoom)`.
+#[inline]
+fn world_to_radar_px_scaled(
+    wx: f64,
+    wy: f64,
+    center_wx: f64,
+    center_wy: f64,
+    scale_px_per_world: f64,
+    cx: f32,
+    cy: f32,
+) -> (f32, f32) {
+    let sx = cx as f64 + (wx - center_wx) * scale_px_per_world;
+    let sy = cy as f64 + (wy - center_wy) * scale_px_per_world;
+    (sx as f32, sy as f32)
+}
+
 /// North-Up world-to-screen projection (exact match with HoYoLAB / LAN Companion).
 #[inline]
 pub fn world_to_radar_px(
@@ -377,10 +420,7 @@ pub fn world_to_radar_px(
     cx: f32,
     cy: f32,
 ) -> (f32, f32) {
-    let s = 2f64.powf(zoom);
-    let sx = cx as f64 + (wx - center_wx) * s;
-    let sy = cy as f64 + (wy - center_wy) * s;
-    (sx as f32, sy as f32)
+    world_to_radar_px_scaled(wx, wy, center_wx, center_wy, 2f64.powf(zoom), cx, cy)
 }
 
 /// Clips a 2D line segment `p0 -> p1` against `bounds = [left, top, right, bottom]`
@@ -436,13 +476,13 @@ fn soften_done_route_color(color: [u8; 4], alpha: u8) -> [u8; 4] {
     [blend(color[0], 210), blend(color[1], 220), blend(color[2], 232), alpha]
 }
 
-/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space, returning
-/// `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
-pub fn underground_overlay_screen_box(
+/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space using precomputed
+/// `scale_px_per_world = 2f64.powf(zoom)`, returning `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
+fn underground_overlay_screen_box_scaled(
     rec: &FloorOverlayRecord,
     center_wx: f64,
     center_wy: f64,
-    zoom: f64,
+    scale_px_per_world: f64,
     cx: f32,
     cy: f32,
 ) -> Option<(f32, f32, f32, f32, bool)> {
@@ -456,8 +496,10 @@ pub fn underground_overlay_screen_box(
     {
         return None;
     }
-    let (x0, y0) = world_to_radar_px(min_lng, min_lat, center_wx, center_wy, zoom, cx, cy);
-    let (x1, y1) = world_to_radar_px(max_lng, max_lat, center_wx, center_wy, zoom, cx, cy);
+    let (x0, y0) =
+        world_to_radar_px_scaled(min_lng, min_lat, center_wx, center_wy, scale_px_per_world, cx, cy);
+    let (x1, y1) =
+        world_to_radar_px_scaled(max_lng, max_lat, center_wx, center_wy, scale_px_per_world, cx, cy);
     let dx = x0.min(x1);
     let dy = y0.min(y1);
     let dw = (x1 - x0).abs();
@@ -466,6 +508,26 @@ pub fn underground_overlay_screen_box(
         return None;
     }
     Some((dx, dy, dw, dh, rec.overlay.reflect_y.unwrap_or(false)))
+}
+
+/// Transforms an underground `FloorOverlayRecord` onto Radar pixel space, returning
+/// `(dst_x, dst_y, dst_w, dst_h, reflect_y)`.
+pub fn underground_overlay_screen_box(
+    rec: &FloorOverlayRecord,
+    center_wx: f64,
+    center_wy: f64,
+    zoom: f64,
+    cx: f32,
+    cy: f32,
+) -> Option<(f32, f32, f32, f32, bool)> {
+    underground_overlay_screen_box_scaled(
+        rec,
+        center_wx,
+        center_wy,
+        2f64.powf(zoom),
+        cx,
+        cy,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -747,7 +809,7 @@ pub(crate) fn step_critically_damped_axis(
 // ---------------------------------------------------------------------------
 
 struct RadarShared {
-    scene: Option<RadarScene>,
+    scene: Option<Arc<RadarScene>>,
     last_scene_at: Option<Instant>,
     /// Counts `update` calls, so an off-screen renderer can tell a new scene from an old one on
     /// its own clock.
@@ -805,6 +867,74 @@ fn radar_window_config(screen_offset: (i32, i32)) -> LayeredWindowConfig {
     }
 }
 
+struct CachedMapMeta {
+    map_id: i32,
+    db: Arc<MultimapDb>,
+    floor_meta: HashMap<i32, (i32, usize)>,
+    floor_overlays: Vec<FloorOverlayRecord>,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn frame_render_signature(
+    w: u32,
+    h: u32,
+    scene: &RadarScene,
+    rx: f64,
+    ry: f64,
+    body_deg: f64,
+    cam_deg: f64,
+    zoom: f64,
+    edit_mode: bool,
+    status: Option<&str>,
+    cur_tile_gen: u64,
+    cur_icon_gen: u64,
+) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    w.hash(&mut hasher);
+    h.hash(&mut hasher);
+    scene.game_rect.x.hash(&mut hasher);
+    scene.game_rect.y.hash(&mut hasher);
+    scene.game_rect.width.hash(&mut hasher);
+    scene.game_rect.height.hash(&mut hasher);
+    scene.map_id.hash(&mut hasher);
+    rx.to_bits().hash(&mut hasher);
+    ry.to_bits().hash(&mut hasher);
+    body_deg.to_bits().hash(&mut hasher);
+    cam_deg.to_bits().hash(&mut hasher);
+    zoom.to_bits().hash(&mut hasher);
+    edit_mode.hash(&mut hasher);
+    status.hash(&mut hasher);
+    cur_tile_gen.hash(&mut hasher);
+    cur_icon_gen.hash(&mut hasher);
+    scene.is_underground.hash(&mut hasher);
+    scene.group_id.hash(&mut hasher);
+    scene.floor_id.hash(&mut hasher);
+    scene.floor_short.hash(&mut hasher);
+    scene.edit_hint.hash(&mut hasher);
+    (Arc::as_ptr(&scene.pins) as usize, scene.pins.len()).hash(&mut hasher);
+    (Arc::as_ptr(&scene.excluded_ids) as usize, scene.excluded_ids.len()).hash(&mut hasher);
+    (Arc::as_ptr(&scene.focus_keys) as usize, scene.focus_keys.len()).hash(&mut hasher);
+    (Arc::as_ptr(&scene.route_legs) as usize, scene.route_legs.len()).hash(&mut hasher);
+    let hash_hint = |hash: &mut DefaultHasher, opt: Option<&RadarTargetHint>| {
+        if let Some(t) = opt {
+            true.hash(hash);
+            t.id.hash(hash);
+            t.lat.to_bits().hash(hash);
+            t.lng.to_bits().hash(hash);
+            t.is_locked.hash(hash);
+            t.is_underground.hash(hash);
+            t.floor_id.hash(hash);
+            t.is_route_stop.hash(hash);
+            t.accent.hash(hash);
+        } else {
+            false.hash(hash);
+        }
+    };
+    hash_hint(&mut hasher, scene.target.as_ref());
+    hash_hint(&mut hasher, scene.route_anchor.as_ref());
+    hasher.finish()
+}
+
 struct RadarUiState {
     shared: Arc<Mutex<RadarShared>>,
     assets: Arc<dyn RadarAssetSource>,
@@ -816,6 +946,12 @@ struct RadarUiState {
     pixmap: Option<Pixmap>,
     clip_mask: Option<Mask>,
     clip_mask_size: (u32, u32),
+    fallback_mask: Option<Mask>,
+    fallback_mask_size: (u32, u32),
+    cached_map_meta: Option<Arc<CachedMapMeta>>,
+    n_badge_cache: Option<(bool, Pixmap)>,
+    floor_pill_cache: Option<(String, Pixmap)>,
+    badge_cache_dpi_q: u16,
     // 60 Hz smoother state (C¹ critically-damped position spring + snappy rotation EMA)
     smooth_wx: Option<f64>,
     smooth_wy: Option<f64>,
@@ -827,8 +963,11 @@ struct RadarUiState {
     last_anim_ts: Option<Instant>,
     anim_timer_active: bool,
     lease_timer_active: bool,
+    pending_persist: bool,
     hover_fade: HoverFadeController,
     last_presented_rect: Option<RectI32>,
+    last_presented_alpha: Option<u8>,
+    last_rendered_sig: Option<u64>,
     last_forced_wda_exclude: Option<bool>,
     last_effective_alpha: u8,
     live_interaction_rect: Option<RectI32>,
@@ -1083,10 +1222,44 @@ impl RadarUiState {
         }
     }
 
+    fn ensure_cached_map_meta(&mut self, map_id: i32, db: &Arc<MultimapDb>) -> Arc<CachedMapMeta> {
+        if let Some(ref cached) = self.cached_map_meta
+            && cached.map_id == map_id
+            && Arc::ptr_eq(&cached.db, db)
+        {
+            return Arc::clone(cached);
+        }
+        let built = Arc::new(CachedMapMeta {
+            map_id,
+            db: Arc::clone(db),
+            floor_meta: build_floor_vertical_meta(db, map_id),
+            floor_overlays: db.floor_overlays_for_map(map_id),
+        });
+        self.cached_map_meta = Some(Arc::clone(&built));
+        built
+    }
+
+    fn schedule_persist_layout(&mut self, ctx: &LayeredWindowCtx<'_>) {
+        self.pending_persist = true;
+        ctx.set_timer(TIMER_ID_RADAR_PERSIST, RADAR_PERSIST_DEBOUNCE_MS);
+    }
+
+    fn flush_pending_persist(&mut self, ctx: &LayeredWindowCtx<'_>) {
+        if self.pending_persist {
+            ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+            self.pending_persist = false;
+            self.persist_layout(None);
+        }
+    }
+
     fn hide_clean(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
+        self.flush_pending_persist(ctx);
         self.live_interaction_rect = None;
+        self.last_presented_rect = None;
+        self.last_presented_alpha = None;
+        self.last_rendered_sig = None;
         ctx.hide();
     }
 
@@ -1171,7 +1344,7 @@ impl RadarUiState {
                 .last_scene_at
                 .is_some_and(|t0| t0.elapsed() <= Duration::from_millis(RADAR_LEASE_MS));
             (
-                choose_radar_frame(
+                choose_radar_frame_arc(
                     g.scene.as_ref(),
                     scene_fresh,
                     g.edit_mode,
@@ -1280,15 +1453,35 @@ impl RadarUiState {
             .or(scene.body_heading)
             .map(|t| wrap_deg_signed(t - cam_deg).abs())
             .unwrap_or(0.0);
-        let still_animating =
-            pos_err_px > 0.25 || speed_px > 1.5 || body_err > 0.15 || cam_err > 0.15 || hover_animating;
+        let motion_animating =
+            pos_err_px > 0.25 || speed_px > 1.5 || body_err > 0.15 || cam_err > 0.15;
+        let still_animating = motion_animating || hover_animating;
 
         let rect_changed = self.last_presented_rect != Some(rect);
-        let need_draw = force_redraw || rect_changed || still_animating || assets_bumped || !ctx.is_visible();
+        let w = rect.width.max(32) as u32;
+        let h = rect.height.max(32) as u32;
+        let frame_sig = frame_render_signature(
+            w,
+            h,
+            &scene,
+            rx,
+            ry,
+            body_deg,
+            cam_deg,
+            zoom,
+            edit_mode,
+            status.as_deref(),
+            cur_tile_gen,
+            cur_icon_gen,
+        );
+        let need_draw = force_redraw
+            || rect_changed
+            || motion_animating
+            || assets_bumped
+            || !ctx.is_visible()
+            || self.last_rendered_sig != Some(frame_sig);
 
         if need_draw {
-            let w = rect.width.max(32) as u32;
-            let h = rect.height.max(32) as u32;
             self.render_frame_into_pixmap(
                 w,
                 h,
@@ -1316,9 +1509,14 @@ impl RadarUiState {
                     .is_ok()
             {
                 self.last_presented_rect = Some(rect);
+                self.last_presented_alpha = Some(effective_alpha);
+                self.last_rendered_sig = Some(frame_sig);
             }
-        } else if ctx.is_visible() {
-            let _ = ctx.present_alpha(effective_alpha);
+        } else if ctx.is_visible()
+            && self.last_presented_alpha != Some(effective_alpha)
+            && ctx.present_alpha(effective_alpha)
+        {
+            self.last_presented_alpha = Some(effective_alpha);
         }
 
         // Dynamic timers: 0% CPU when converged & stationary! The lease timer also runs in Edit
@@ -1355,7 +1553,7 @@ impl RadarUiState {
 
         let wf = w as f32;
         let hf = h as f32;
-        let dpi_scale = (scene.game_rect.height as f32 / 1080.0).clamp(0.75, 2.0);
+        let dpi_scale = crate::layered::compute_dpi_scale(scene.game_rect.height, 1080.0, 0.75, 2.0);
         let pad = 2.0f32;
         let radius = (12.0 * dpi_scale).clamp(8.0, 18.0);
 
@@ -1401,16 +1599,20 @@ impl RadarUiState {
 
         let cx = wf * 0.5;
         let cy = hf * 0.5;
-        let scale_px_per_world = 2f64.powf(zoom);
+        let scale_px_per_world = 2f64.powf(zoom) * (dpi_scale as f64);
 
         // 3. Draw North-Up HoYoLAB Color Tiles with zero-blank parent fallback.
         let maps_db = self.assets.maps_db();
+        let map_meta = self.ensure_cached_map_meta(scene.map_id, &maps_db);
         let mut tiles_to_prefetch: Vec<(i32, i32, i32)> = Vec::new();
+        let mut fallback_mask = self.fallback_mask.take();
+        let mut fallback_mask_size = self.fallback_mask_size;
         if let Some(mdata) = maps_db.map(scene.map_id)
             && let Some(ref d2) = mdata.detail_v2
             && !d2.map_version.trim().is_empty()
         {
-            let tz = (zoom.ceil() as i32).clamp(d2.min_zoom, d2.max_zoom);
+            let eff_zoom = zoom + (dpi_scale as f64).log2();
+            let tz = (eff_zoom.ceil() as i32).clamp(d2.min_zoom, d2.max_zoom);
             let tz_scale = 2f64.powi(tz);
             let tile_world = 256.0 / tz_scale;
             let half_w_world = (wf as f64 * 0.5) / scale_px_per_world;
@@ -1437,7 +1639,15 @@ impl RadarUiState {
                 for tx in tx0..=tx1.min(max_tx) {
                     let tile_wx = (tx as f64 * 256.0) / tz_scale - ox;
                     let tile_wy = (ty as f64 * 256.0) / tz_scale - oy;
-                    let (sx, sy) = world_to_radar_px(tile_wx, tile_wy, rx, ry, zoom, cx, cy);
+                    let (sx, sy) = world_to_radar_px_scaled(
+                        tile_wx,
+                        tile_wy,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    );
 
                     let exact = {
                         let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
@@ -1468,12 +1678,16 @@ impl RadarUiState {
                                 let sub_y = (ty - (pty << shift)) as f32 * sub_h;
                                 let sx_scale = dst_tile_px / sub_w.max(1.0);
                                 let sy_scale = dst_tile_px / sub_h.max(1.0);
-                                // Crop sub-tile by clipping to the destination tile rect (tiny-skia).
-                                let mut sub_mask = Mask::new(w, h);
-                                if let Some(ref mut sm) = sub_mask
+                                // Reuse cached sub-tile clip mask to avoid per-tile heap allocation.
+                                if fallback_mask_size != (w, h) || fallback_mask.is_none() {
+                                    fallback_mask = Mask::new(w, h);
+                                    fallback_mask_size = (w, h);
+                                }
+                                if let Some(ref mut sm) = fallback_mask
                                     && let Some(tile_rect_path) =
                                         build_rounded_rect_path(sx, sy, dst_tile_px + 0.6, dst_tile_px + 0.6, 0.0)
                                 {
+                                    sm.data_mut().fill(0);
                                     sm.fill_path(
                                         &tile_rect_path,
                                         FillRule::Winding,
@@ -1523,6 +1737,8 @@ impl RadarUiState {
                 }
             }
         }
+        self.fallback_mask = fallback_mask;
+        self.fallback_mask_size = fallback_mask_size;
         if !tiles_to_prefetch.is_empty() {
             self.assets
                 .prefetch_color_tiles_async(scene.map_id, &tiles_to_prefetch);
@@ -1537,15 +1753,25 @@ impl RadarUiState {
                 p.set_color_rgba8(10, 12, 18, 143); // rgba(10,12,18,0.56)
                 pm.fill_path(&dim_path, &p, FillRule::Winding, Transform::identity(), self.clip_mask.as_ref());
             }
-            if let Some(rec) = resolve_active_floor_overlay(&maps_db, scene, rx, ry) {
+            if let Some(rec) = resolve_active_floor_overlay_from_records(
+                &map_meta.floor_overlays,
+                scene,
+                rx,
+                ry,
+            ) {
                 let ug_pm = {
                     let mut b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
                     b.ug.get(&(rec.map_id, rec.group_id, rec.floor_id))
                 };
                 if let Some(ug_img) = ug_pm {
-                    if let Some((dx, dy, dw, dh, reflect_y)) =
-                        underground_overlay_screen_box(&rec, rx, ry, zoom, cx, cy)
-                    {
+                    if let Some((dx, dy, dw, dh, reflect_y)) = underground_overlay_screen_box_scaled(
+                        rec,
+                        rx,
+                        ry,
+                        scale_px_per_world,
+                        cx,
+                        cy,
+                    ) {
                         let sx = dw / ug_img.width().max(1) as f32;
                         let sy = dh / ug_img.height().max(1) as f32;
                         let tf = if reflect_y {
@@ -1577,8 +1803,24 @@ impl RadarUiState {
                 .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
 
             for leg in ordered_legs {
-                let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
-                let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
+                let (x0, y0) = world_to_radar_px_scaled(
+                    leg.from_lng,
+                    leg.from_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
+                let (x1, y1) = world_to_radar_px_scaled(
+                    leg.to_lng,
+                    leg.to_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if (x0 < -24.0 && x1 < -24.0)
                     || (x0 > wf + 24.0 && x1 > wf + 24.0)
                     || (y0 < -24.0 && y1 < -24.0)
@@ -1592,20 +1834,20 @@ impl RadarUiState {
                 if let Some(path) = pb.finish() {
                     let [r, g, b, base_a] = leg.color;
                     let (w_line, alpha, casing_alpha, casing_w, line_rgba) = if leg.done {
-                        let w = if leg.emphasized { 2.8 } else { 2.2 };
+                        let w = (if leg.emphasized { 2.8 } else { 2.2 }) * dpi_scale;
                         let a = if leg.emphasized { 210 } else { 175 };
                         let ca = if leg.emphasized { 190 } else { 160 };
-                        let cw = w + if leg.emphasized { 2.8 } else { 2.4 };
+                        let cw = w + (if leg.emphasized { 2.8 } else { 2.4 }) * dpi_scale;
                         (w, a, ca, cw, soften_done_route_color(leg.color, a))
                     } else {
-                        let w = if leg.emphasized { 3.5 } else { 2.6 };
+                        let w = (if leg.emphasized { 3.5 } else { 2.6 }) * dpi_scale;
                         let a = if leg.emphasized {
                             base_a.max(245)
                         } else {
                             base_a.max(215)
                         };
                         let ca = if leg.emphasized { 215 } else { 195 };
-                        let cw = w + if leg.emphasized { 3.2 } else { 2.8 };
+                        let cw = w + (if leg.emphasized { 3.2 } else { 2.8 }) * dpi_scale;
                         (w, a, ca, cw, [r, g, b, a])
                     };
                     let _ = alpha;
@@ -1665,7 +1907,7 @@ impl RadarUiState {
                                 (false, false) => 4.4,
                                 (true, true) => 4.6,
                                 (true, false) => 3.8,
-                            };
+                            } * dpi_scale;
                             let mut cpb = PathBuilder::new();
                             cpb.move_to(mx + ux * sz, my + uy * sz);
                             cpb.line_to(
@@ -1680,7 +1922,7 @@ impl RadarUiState {
                             cpb.close();
                             if let Some(chev) = cpb.finish() {
                                 let st_chev = Stroke {
-                                    width: 1.8,
+                                    width: 1.8 * dpi_scale,
                                     line_cap: LineCap::Round,
                                     line_join: LineJoin::Round,
                                     ..Stroke::default()
@@ -1709,7 +1951,7 @@ impl RadarUiState {
                             continue;
                         }
                         if leg.done {
-                            let r_ring = if leg.emphasized { 3.8 } else { 3.0 };
+                            let r_ring = (if leg.emphasized { 3.8 } else { 3.0 }) * dpi_scale;
                             if let Some(circle) = PathBuilder::from_circle(nx, ny, r_ring) {
                                 let mut p_hole = Paint {
                                     anti_alias: true,
@@ -1724,7 +1966,7 @@ impl RadarUiState {
                                     self.clip_mask.as_ref(),
                                 );
                                 let st_ring = Stroke {
-                                    width: 1.4,
+                                    width: 1.4 * dpi_scale,
                                     line_cap: LineCap::Round,
                                     line_join: LineJoin::Round,
                                     ..Stroke::default()
@@ -1738,8 +1980,8 @@ impl RadarUiState {
                                 );
                             }
                         } else {
-                            let outer_r = if leg.emphasized { 3.6 } else { 2.8 };
-                            let inner_r = if leg.emphasized { 2.2 } else { 1.7 };
+                            let outer_r = (if leg.emphasized { 3.6 } else { 2.8 }) * dpi_scale;
+                            let inner_r = (if leg.emphasized { 2.2 } else { 1.7 }) * dpi_scale;
                             if let Some(outer) = PathBuilder::from_circle(nx, ny, outer_r) {
                                 pm.fill_path(
                                     &outer,
@@ -1772,7 +2014,7 @@ impl RadarUiState {
             let b = self.bank.lock().unwrap_or_else(|e| e.into_inner());
             b.ui_sprites.clone()
         };
-        let floor_meta = build_floor_vertical_meta(&maps_db, scene.map_id);
+        let floor_meta = &map_meta.floor_meta;
         let mut target_rendered = false;
         let mut anchor_rendered = false;
         if let Some(mdata) = maps_db.map(scene.map_id) {
@@ -1789,7 +2031,15 @@ impl RadarUiState {
                 if !wp.is_primary || wp.label_id <= 0 {
                     continue;
                 }
-                let (sx, sy) = world_to_radar_px(wp.x_pos, wp.y_pos, rx, ry, zoom, cx, cy);
+                let (sx, sy) = world_to_radar_px_scaled(
+                    wp.x_pos,
+                    wp.y_pos,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if sx < -28.0 || sx > wf + 28.0 || sy < -28.0 || sy > hf + 40.0 {
                     continue;
                 }
@@ -1862,14 +2112,14 @@ impl RadarUiState {
                     scene.floor_id,
                     wp_is_ug,
                     wp_fid_str.as_deref(),
-                    &floor_meta,
+                    floor_meta,
                 );
                 let opacity = if wp_same_floor { 0.95 } else { 0.40 };
                 draw_hoyolab_marker(
                     &mut pm,
                     sx,
                     sy,
-                    RADAR_WAYPOINT_SCALE,
+                    RADAR_WAYPOINT_SCALE * dpi_scale,
                     wp_icon.as_deref(),
                     &ui_sprites,
                     false,
@@ -1891,7 +2141,7 @@ impl RadarUiState {
                     scene.floor_id,
                     wp_is_ug,
                     wp_fid_str.as_deref(),
-                    &floor_meta,
+                    floor_meta,
                 );
                 let wp_icon = self.resolve_pin_icon(scene.map_id, wp.label_id, None, cur_icon_gen);
                 let eff_sign = if wp.icon_sign != 0 {
@@ -1901,14 +2151,15 @@ impl RadarUiState {
                 } else {
                     0
                 };
-                let hi_scale = RADAR_WAYPOINT_SCALE * 1.24;
+                let hi_scale = RADAR_WAYPOINT_SCALE * 1.24 * dpi_scale;
                 if dw.draw_beacon {
                     draw_target_beacon_ring(
                         &mut pm,
                         dw.sx,
                         dw.sy,
-                        16.5,
+                        16.5 * dpi_scale,
                         dw.accent,
+                        dpi_scale,
                         self.clip_mask.as_ref(),
                     );
                 }
@@ -1938,13 +2189,22 @@ impl RadarUiState {
             .as_ref()
             .and_then(|t| t.accent)
             .unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-        let mut visible_pins: Vec<(&RadarPin, f32, f32, bool, bool)> = Vec::new();
+        let mut visible_pins: Vec<(&RadarPin, f32, f32, bool, bool, bool)> = Vec::new();
+        let has_focus = !scene.focus_keys.is_empty();
 
         for pin in scene.pins.iter() {
             if pin.marked || scene.excluded_ids.contains(&pin.id) {
                 continue;
             }
-            let (sx, sy) = world_to_radar_px(pin.lng, pin.lat, rx, ry, zoom, cx, cy);
+            let (sx, sy) = world_to_radar_px_scaled(
+                pin.lng,
+                pin.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             if sx < -26.0 || sx > wf + 26.0 || sy < -26.0 || sy > hf + 42.0 {
                 continue;
             }
@@ -1953,12 +2213,21 @@ impl RadarUiState {
             if is_target {
                 target_rendered = true;
             }
-            visible_pins.push((pin, sx, sy, same_floor, is_target));
+            let focused = is_target
+                || !has_focus
+                || gh_core::nav_controller::pin_matches_focus_keys(
+                    Some(pin.label_id as i64).filter(|&v| v > 0),
+                    &pin.category,
+                    &scene.focus_keys,
+                );
+            visible_pins.push((pin, sx, sy, same_floor, focused, is_target));
         }
-        // Back-to-front ordering: off-floor first, same-floor middle, active target last.
-        visible_pins.sort_by_key(|(_, _, _, same_floor, is_target)| (*is_target as u8) * 2 + (*same_floor as u8));
+        // Back-to-front ordering: unfocused/off-floor first, focused same-floor middle, active target last.
+        visible_pins.sort_by_key(|(_, _, _, same_floor, focused, is_target)| {
+            (*is_target as u8) * 4 + (*focused as u8) * 2 + (*same_floor as u8)
+        });
 
-        for (pin, sx, sy, same_floor, is_target) in visible_pins {
+        for (pin, sx, sy, same_floor, focused, is_target) in visible_pins {
             let is_user_locked = is_target
                 && scene.target.as_ref().is_some_and(|t| t.is_locked);
             let is_route_stop = is_target
@@ -1976,19 +2245,28 @@ impl RadarUiState {
             } else {
                 0
             };
-            let opacity = if same_floor || is_target { 1.0 } else { 0.42 };
-            let scale = if is_target {
-                RADAR_PIN_SCALE * 1.18
+            let opacity = if is_target || (same_floor && focused) {
+                1.0
+            } else if same_floor {
+                0.45
+            } else if focused {
+                0.42
             } else {
-                RADAR_PIN_SCALE
+                0.26
+            };
+            let scale = if is_target {
+                RADAR_PIN_SCALE * 1.18 * dpi_scale
+            } else {
+                RADAR_PIN_SCALE * dpi_scale
             };
             if is_route_stop {
                 draw_target_beacon_ring(
                     &mut pm,
                     sx,
                     sy,
-                    17.5,
+                    17.5 * dpi_scale,
                     target_accent,
+                    dpi_scale,
                     self.clip_mask.as_ref(),
                 );
             } else if is_user_locked {
@@ -1996,8 +2274,9 @@ impl RadarUiState {
                     &mut pm,
                     sx,
                     sy,
-                    17.5,
+                    17.5 * dpi_scale,
                     LOCKED_TARGET_GOLD,
+                    dpi_scale,
                     self.clip_mask.as_ref(),
                 );
             }
@@ -2006,7 +2285,7 @@ impl RadarUiState {
                 scene.floor_id,
                 pin.is_underground,
                 pin.floor_id.as_deref(),
-                &floor_meta,
+                floor_meta,
             );
             draw_hoyolab_marker(
                 &mut pm,
@@ -2036,8 +2315,24 @@ impl RadarUiState {
                 .chain(scene.route_legs.iter().filter(|l| l.emphasized && !l.done));
 
             for leg in ordered_threads {
-                let (x0, y0) = world_to_radar_px(leg.from_lng, leg.from_lat, rx, ry, zoom, cx, cy);
-                let (x1, y1) = world_to_radar_px(leg.to_lng, leg.to_lat, rx, ry, zoom, cx, cy);
+                let (x0, y0) = world_to_radar_px_scaled(
+                    leg.from_lng,
+                    leg.from_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
+                let (x1, y1) = world_to_radar_px_scaled(
+                    leg.to_lng,
+                    leg.to_lat,
+                    rx,
+                    ry,
+                    scale_px_per_world,
+                    cx,
+                    cy,
+                );
                 if (x0 < -24.0 && x1 < -24.0)
                     || (x0 > wf + 24.0 && x1 > wf + 24.0)
                     || (y0 < -24.0 && y1 < -24.0)
@@ -2050,12 +2345,12 @@ impl RadarUiState {
                 pb.line_to(x1, y1);
                 if let Some(path) = pb.finish() {
                     let (thread_w, thread_rgba) = if leg.done {
-                        let tw = if leg.emphasized { 1.6 } else { 1.2 };
+                        let tw = (if leg.emphasized { 1.6 } else { 1.2 }) * dpi_scale;
                         let a = if leg.emphasized { 145 } else { 110 };
                         (tw, soften_done_route_color(leg.color, a))
                     } else {
                         let [r, g, b, _] = leg.color;
-                        let tw = if leg.emphasized { 1.8 } else { 1.4 };
+                        let tw = (if leg.emphasized { 1.8 } else { 1.4 }) * dpi_scale;
                         let a = if leg.emphasized { 185 } else { 145 };
                         (tw, [r, g, b, a])
                     };
@@ -2084,11 +2379,27 @@ impl RadarUiState {
 
         // 7b. On-screen glowing beacon for non-pin route targets/anchors (e.g. walking waypoints or custom teleports).
         let draw_hint_beacon = |pm: &mut Pixmap, hint: &RadarTargetHint, radius: f32| {
-            let (tx, ty) = world_to_radar_px(hint.lng, hint.lat, rx, ry, zoom, cx, cy);
+            let (tx, ty) = world_to_radar_px_scaled(
+                hint.lng,
+                hint.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             if tx >= 6.0 && tx <= wf - 6.0 && ty >= 6.0 && ty <= hf - 6.0 {
                 let accent = hint.accent.unwrap_or(DEFAULT_RADAR_ROUTE_COLOR);
-                draw_target_beacon_ring(pm, tx, ty, radius, accent, self.clip_mask.as_ref());
-                if let Some(core) = PathBuilder::from_circle(tx, ty, 3.8) {
+                draw_target_beacon_ring(
+                    pm,
+                    tx,
+                    ty,
+                    radius * dpi_scale,
+                    accent,
+                    dpi_scale,
+                    self.clip_mask.as_ref(),
+                );
+                if let Some(core) = PathBuilder::from_circle(tx, ty, 3.8 * dpi_scale) {
                     let mut cp = Paint {
                         anti_alias: true,
                         ..Default::default()
@@ -2112,7 +2423,15 @@ impl RadarUiState {
 
         // Off-screen locked/active target edge pointer tucked neatly inside card border.
         if let Some(ref tgt) = scene.target {
-            let (tx, ty) = world_to_radar_px(tgt.lng, tgt.lat, rx, ry, zoom, cx, cy);
+            let (tx, ty) = world_to_radar_px_scaled(
+                tgt.lng,
+                tgt.lat,
+                rx,
+                ry,
+                scale_px_per_world,
+                cx,
+                cy,
+            );
             let margin = 16.0;
             if tx < margin || tx > wf - margin || ty < margin || ty > hf - margin {
                 draw_offscreen_target_edge_arrow(
@@ -2132,19 +2451,27 @@ impl RadarUiState {
         // 8. Center Player Arrow + Camera FOV Cone (60 Hz, matches Genshin minimap). The Edit Mode
         //    placeholder has no player, so it says why instead.
         if let Some(status) = placeholder_status {
-            self.draw_placeholder_status(&mut pm, wf, hf, status);
+            self.draw_placeholder_status(&mut pm, wf, hf, status, dpi_scale);
         } else {
-            draw_player_fov_and_arrow(&mut pm, cx, cy, cam_deg, body_deg, self.clip_mask.as_ref());
+            draw_player_fov_and_arrow(
+                &mut pm,
+                cx,
+                cy,
+                cam_deg,
+                body_deg,
+                dpi_scale,
+                self.clip_mask.as_ref(),
+            );
         }
 
         // 9. Subtle inner edge vignette so map dissolves softly into rounded corners.
         draw_inner_vignette(&mut pm, pad, wf, hf, radius, self.clip_mask.as_ref());
 
         // 10. Ultra-thin Teyvat Celestial Hairline border + 4 delicate corner accents.
-        draw_celestial_frame(&mut pm, pad, wf, hf, radius, edit_mode);
+        draw_celestial_frame(&mut pm, pad, wf, hf, radius, dpi_scale, edit_mode);
 
         // 11. Minimalist contextual micro-badges (`N` pip, underground floor pill, Edit Mode overlay).
-        self.draw_micro_badges(&mut pm, wf, hf, pad, scene, zoom, edit_mode);
+        self.draw_micro_badges(&mut pm, w, wf, hf, pad, dpi_scale, scene, zoom, edit_mode);
 
         self.pixmap = Some(pm);
     }
@@ -2153,75 +2480,181 @@ impl RadarUiState {
     fn draw_micro_badges(
         &mut self,
         pm: &mut Pixmap,
+        w: u32,
         wf: f32,
         hf: f32,
         pad: f32,
+        dpi_scale: f32,
         scene: &RadarScene,
         zoom: f64,
         edit_mode: bool,
     ) {
-        // Subtle `N` compass pip at top-center (North-Up orientation cue).
-        let n_style = TextStyle::new(10.5, FontWeightRole::Bold, [236, 229, 216, 175])
-            .with_line_height(12.0);
-        let n_fx = TextEffect::Shadow {
-            offset_x: 1,
-            offset_y: 1,
-            color: [6, 9, 16, 210],
-        };
-        let _ = self.fonts.draw_text(
-            &mut pm.as_mut(),
-            "N",
-            wf * 0.5 - 10.0,
-            pad + 3.0,
-            Some(20.0),
-            TextAlign::Center,
-            Wrap::None,
-            Ellipsize::None,
-            n_style,
-            n_fx,
-        );
+        let dpi_q = (dpi_scale * 100.0).round() as u16;
+        if self.badge_cache_dpi_q != dpi_q {
+            self.n_badge_cache = None;
+            self.floor_pill_cache = None;
+            self.badge_cache_dpi_q = dpi_q;
+        }
 
-        // Underground floor pill (top-left) ONLY when underground.
-        if scene.is_underground && !scene.floor_short.is_empty() {
-            let pill_w = (scene.floor_short.chars().count() as f32 * 7.5 + 14.0).clamp(28.0, 66.0);
-            let pill_h = 18.0;
-            let px = pad + 8.0;
-            let py = pad + 7.0;
-            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, pill_h, 6.0) {
-                let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-                p.set_color_rgba8(14, 18, 28, 195);
-                pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
-                let mut rim = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                rim.set_color_rgba8(211, 188, 142, 130);
-                let st = Stroke {
-                    width: 1.0,
-                    ..Stroke::default()
-                };
-                pm.stroke_path(&bg, &rim, &st, Transform::identity(), None);
+        // `N` compass micro-pill at top-center (North-Up orientation cue; dark pill keeps >=10:1 over snow).
+        let w_is_odd = (w & 1) == 1;
+        let cache_hit = self
+            .n_badge_cache
+            .as_ref()
+            .is_some_and(|(odd, _)| *odd == w_is_odd);
+        if !cache_hit {
+            let n_font_px = (11.0 * dpi_scale).max(11.0);
+            let n_pill_w = (20.0 * dpi_scale).round();
+            let n_pill_h = (17.0 * dpi_scale).round();
+            let n_pad = 2.0f32;
+            let cw = (n_pill_w + n_pad * 2.0).ceil() as u32;
+            let ch = (n_pill_h + n_pad * 2.0).ceil() as u32;
+            if let Some(mut n_pm) = Pixmap::new(cw, ch) {
+                if let Some(bg) =
+                    build_rounded_rect_path(n_pad, n_pad, n_pill_w, n_pill_h, 5.0 * dpi_scale)
+                {
+                    let mut p = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p.set_color_rgba8(20, 24, 34, 210);
+                    n_pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                    let mut rim = Paint {
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    rim.set_color_rgba8(211, 188, 142, 165);
+                    let st = Stroke {
+                        width: (1.0 * dpi_scale).max(1.0),
+                        ..Stroke::default()
+                    };
+                    n_pm.stroke_path(&bg, &rim, &st, Transform::identity(), None);
+                }
+                let n_style = TextStyle::new(n_font_px, FontWeightRole::Bold, [242, 236, 224, 245])
+                    .with_line_height((13.0 * dpi_scale).max(13.0));
+                let nm = self.fonts.measure_text("N", n_style, None, Wrap::None, Ellipsize::None);
+                let text_y = n_pad + (n_pill_h - nm.visual_height.max(n_font_px * 0.72)) * 0.5
+                    - nm.visual_top_offset;
+                let bx = if w_is_odd { n_pad + 0.5 } else { n_pad };
+                let _ = self.fonts.draw_text(
+                    &mut n_pm.as_mut(),
+                    "N",
+                    bx,
+                    text_y,
+                    Some(n_pill_w),
+                    TextAlign::Center,
+                    Wrap::None,
+                    Ellipsize::None,
+                    n_style,
+                    TextEffect::None,
+                );
+                self.n_badge_cache = Some((w_is_odd, n_pm));
             }
-            let fl_style = TextStyle::new(10.5, FontWeightRole::Bold, [211, 188, 142, 245])
-                .with_line_height(14.0);
-            let fl_line = self
-                .fonts
-                .truncate_line(&scene.floor_short, fl_style, (pill_w - 4.0).max(12.0));
-            let _ = self.fonts.draw_text(
-                &mut pm.as_mut(),
-                &fl_line,
-                px,
-                py + 2.0,
-                Some(pill_w),
-                TextAlign::Center,
-                Wrap::None,
-                Ellipsize::None,
-                fl_style,
-                TextEffect::None,
+        }
+        if let Some((_, ref n_pm)) = self.n_badge_cache {
+            let paint = PixmapPaint::default();
+            pm.draw_pixmap(
+                (w as i32) / 2 - (n_pm.width() as i32) / 2,
+                pad.round() as i32 + (3.0 * dpi_scale).round() as i32,
+                n_pm.as_ref(),
+                &paint,
+                Transform::identity(),
+                None,
             );
+        }
+
+        // Underground floor pill (top-left) ONLY when underground (cached per `floor_short` & DPI).
+        if scene.is_underground && !scene.floor_short.is_empty() {
+            let pill_hit = self
+                .floor_pill_cache
+                .as_ref()
+                .is_some_and(|(txt, _)| txt == &scene.floor_short);
+            if !pill_hit {
+                let fl_px = (11.0 * dpi_scale).max(11.0);
+                let fl_style = TextStyle::new(fl_px, FontWeightRole::Bold, [211, 188, 142, 245])
+                    .with_line_height((14.0 * dpi_scale).max(14.0));
+                let measured = self.fonts.measure_text(
+                    &scene.floor_short,
+                    fl_style,
+                    None,
+                    Wrap::None,
+                    Ellipsize::None,
+                );
+                let pill_w = (measured.width + 14.0 * dpi_scale)
+                    .clamp(30.0 * dpi_scale, 118.0 * dpi_scale);
+                let pill_h = (19.0 * dpi_scale).round();
+                let p_pad = 2.0f32;
+                let cw = (pill_w.ceil() as u32) + 4;
+                let ch = (pill_h.ceil() as u32) + 4;
+                if let Some(mut pill_pm) = Pixmap::new(cw, ch) {
+                    if let Some(bg) =
+                        build_rounded_rect_path(p_pad, p_pad, pill_w, pill_h, 6.0 * dpi_scale)
+                    {
+                        let mut p = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        p.set_color_rgba8(14, 18, 28, 205);
+                        pill_pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
+                        let mut rim = Paint {
+                            anti_alias: true,
+                            ..Default::default()
+                        };
+                        rim.set_color_rgba8(211, 188, 142, 155);
+                        let st = Stroke {
+                            width: (1.0 * dpi_scale).max(1.0),
+                            ..Stroke::default()
+                        };
+                        pill_pm.stroke_path(
+                            &bg,
+                            &rim,
+                            &st,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                    let fl_line = self.fonts.truncate_line(
+                        &scene.floor_short,
+                        fl_style,
+                        (pill_w - 8.0 * dpi_scale).max(12.0),
+                    );
+                    let lm = self.fonts.measure_text(
+                        &fl_line,
+                        fl_style,
+                        None,
+                        Wrap::None,
+                        Ellipsize::None,
+                    );
+                    let ty = p_pad + (pill_h - lm.visual_height.max(fl_px * 0.72)) * 0.5
+                        - lm.visual_top_offset;
+                    let _ = self.fonts.draw_text(
+                        &mut pill_pm.as_mut(),
+                        &fl_line,
+                        p_pad,
+                        ty,
+                        Some(pill_w),
+                        TextAlign::Center,
+                        Wrap::None,
+                        Ellipsize::None,
+                        fl_style,
+                        TextEffect::None,
+                    );
+                    self.floor_pill_cache = Some((scene.floor_short.clone(), pill_pm));
+                }
+            }
+            if let Some((_, ref pill_pm)) = self.floor_pill_cache {
+                let px = pad + 8.0 * dpi_scale;
+                let py = pad + 6.0 * dpi_scale;
+                let paint = PixmapPaint::default();
+                pm.draw_pixmap(
+                    (px - 2.0).round() as i32,
+                    (py - 2.0).round() as i32,
+                    pill_pm.as_ref(),
+                    &paint,
+                    Transform::identity(),
+                    None,
+                );
+            }
         }
 
         // Edit Mode size/zoom badge + 1-line hint.
@@ -2233,27 +2666,34 @@ impl RadarUiState {
                 hf.round() as i32,
                 zoom_mult
             );
-            let pill_w = 148.0f32.min(wf - 20.0);
+            let pill_w = (156.0 * dpi_scale).min(wf - 20.0 * dpi_scale);
+            let pill_h = (22.0 * dpi_scale).round();
             let px = (wf - pill_w) * 0.5;
-            let py = pad + 20.0;
-            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, 22.0, 7.0) {
+            let py = pad + (24.0 * dpi_scale).round();
+            if let Some(bg) = build_rounded_rect_path(px, py, pill_w, pill_h, 7.0 * dpi_scale) {
                 let mut p = Paint {
-                anti_alias: true,
-                ..Default::default()
-            };
-                p.set_color_rgba8(14, 18, 28, 215);
+                    anti_alias: true,
+                    ..Default::default()
+                };
+                p.set_color_rgba8(14, 18, 28, 220);
                 pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
             }
-            let dim_style = TextStyle::new(11.5, FontWeightRole::Bold, [248, 250, 252, 245])
-                .with_line_height(15.0);
+            let dim_px = (11.5 * dpi_scale).max(11.5);
+            let dim_style = TextStyle::new(dim_px, FontWeightRole::Bold, [242, 236, 224, 245])
+                .with_line_height((15.0 * dpi_scale).max(15.0));
             let dim_line = self
                 .fonts
-                .truncate_line(&dim_text, dim_style, (pill_w - 6.0).max(20.0));
+                .truncate_line(&dim_text, dim_style, (pill_w - 8.0 * dpi_scale).max(20.0));
+            let dm = self
+                .fonts
+                .measure_text(&dim_line, dim_style, None, Wrap::None, Ellipsize::None);
+            let dim_y = py + (pill_h - dm.visual_height.max(dim_px * 0.72)) * 0.5
+                - dm.visual_top_offset;
             let _ = self.fonts.draw_text(
                 &mut pm.as_mut(),
                 &dim_line,
                 px,
-                py + 3.0,
+                dim_y,
                 Some(pill_w),
                 TextAlign::Center,
                 Wrap::None,
@@ -2262,31 +2702,45 @@ impl RadarUiState {
                 TextEffect::None,
             );
 
-            if !scene.edit_hint.is_empty() && hf >= 140.0 {
-                let hint_w = (wf - 16.0).max(40.0);
-                let hy = hf - 26.0;
-                if let Some(bg) = build_rounded_rect_path(8.0, hy, hint_w, 19.0, 6.0) {
+            if !scene.edit_hint.is_empty() && hf >= 140.0 * dpi_scale {
+                let side = 8.0 * dpi_scale;
+                let hint_w = (wf - side * 2.0).max(40.0);
+                let hint_h = (21.0 * dpi_scale).round();
+                let hy = hf - hint_h - (7.0 * dpi_scale).round();
+                if let Some(bg) =
+                    build_rounded_rect_path(side, hy, hint_w, hint_h, 6.0 * dpi_scale)
+                {
                     let mut p = Paint {
-                    anti_alias: true,
-                    ..Default::default()
-                };
-                    p.set_color_rgba8(14, 18, 28, 210);
+                        anti_alias: true,
+                        ..Default::default()
+                    };
+                    p.set_color_rgba8(14, 18, 28, 215);
                     pm.fill_path(&bg, &p, FillRule::Winding, Transform::identity(), None);
                 }
+                let hint_px = (11.0 * dpi_scale).max(11.0);
                 let hint_style =
-                    TextStyle::new(10.0, FontWeightRole::Regular, [236, 229, 216, 235])
-                        .with_line_height(13.0);
+                    TextStyle::new(hint_px, FontWeightRole::Regular, [236, 229, 216, 240])
+                        .with_line_height((14.0 * dpi_scale).max(14.0));
                 let hint_line = self.fonts.truncate_line(
                     &scene.edit_hint,
                     hint_style,
-                    (hint_w - 8.0).max(24.0),
+                    (hint_w - 10.0 * dpi_scale).max(24.0),
                 );
+                let hm = self.fonts.measure_text(
+                    &hint_line,
+                    hint_style,
+                    None,
+                    Wrap::None,
+                    Ellipsize::None,
+                );
+                let hint_y = hy + (hint_h - hm.visual_height.max(hint_px * 0.72)) * 0.5
+                    - hm.visual_top_offset;
                 let _ = self.fonts.draw_text(
                     &mut pm.as_mut(),
                     &hint_line,
-                    12.0,
-                    hy + 3.0,
-                    Some(hint_w - 8.0),
+                    side + 5.0 * dpi_scale,
+                    hint_y,
+                    Some((hint_w - 10.0 * dpi_scale).max(20.0)),
                     TextAlign::Center,
                     Wrap::None,
                     Ellipsize::None,
@@ -2297,20 +2751,28 @@ impl RadarUiState {
         }
     }
 
-    fn draw_placeholder_status(&mut self, pm: &mut Pixmap, wf: f32, hf: f32, status: &str) {
-        let style = TextStyle::new(13.0, FontWeightRole::Bold, [236, 229, 216, 230])
-            .with_line_height(17.0);
+    fn draw_placeholder_status(
+        &mut self,
+        pm: &mut Pixmap,
+        wf: f32,
+        hf: f32,
+        status: &str,
+        dpi_scale: f32,
+    ) {
+        let s = dpi_scale.clamp(0.75, 2.0);
+        let style = TextStyle::new((13.0 * s).max(11.0), FontWeightRole::Bold, [242, 236, 224, 236])
+            .with_line_height((17.0 * s).max(14.0));
         let fx = TextEffect::Shadow {
             offset_x: 1,
             offset_y: 1,
             color: [6, 9, 16, 210],
         };
-        let max_w = (wf - 32.0).max(40.0);
+        let max_w = (wf - 32.0 * s).max(40.0);
         let _ = self.fonts.draw_text(
             &mut pm.as_mut(),
             status,
             (wf - max_w) * 0.5,
-            hf * 0.5 - 9.0,
+            hf * 0.5 - 9.0 * s,
             Some(max_w),
             TextAlign::Center,
             Wrap::Word,
@@ -2325,7 +2787,7 @@ impl RadarUiState {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let (Some(w_rect), Some(anchor)) = (
                 rect,
-                layout_anchor_rect(g.scene.as_ref(), g.edit_placeholder.as_ref()),
+                layout_anchor_rect(g.scene.as_deref(), g.edit_placeholder.as_ref()),
             ) && let Some(new_rel) = radar_rect_to_relative(w_rect, anchor)
             {
                 g.rel_rect = Some(new_rel);
@@ -2352,7 +2814,11 @@ impl LayeredHandler for RadarUiState {
         _lparam: isize,
     ) -> Option<isize> {
         match msg {
-            WM_APP_RADAR_UPDATE | WM_APP_RADAR_ASSET_READY => {
+            WM_APP_RADAR_UPDATE => {
+                self.step_and_render(ctx, false);
+                Some(0)
+            }
+            WM_APP_RADAR_ASSET_READY => {
                 self.step_and_render(ctx, true);
                 Some(0)
             }
@@ -2397,6 +2863,8 @@ impl LayeredHandler for RadarUiState {
             } else if !edit_mode && expired {
                 self.hide_clean(ctx);
             }
+        } else if timer_id == TIMER_ID_RADAR_PERSIST {
+            self.flush_pending_persist(ctx);
         }
     }
 
@@ -2413,6 +2881,10 @@ impl LayeredHandler for RadarUiState {
 
     fn on_drag_end(&mut self, ctx: &mut LayeredWindowCtx<'_>, window_rect: RectI32) {
         self.live_interaction_rect = None;
+        if self.pending_persist {
+            ctx.kill_timer(TIMER_ID_RADAR_PERSIST);
+            self.pending_persist = false;
+        }
         if window_rect.width > 0 && window_rect.height > 0 {
             self.persist_layout(Some(window_rect));
         }
@@ -2446,15 +2918,25 @@ impl LayeredHandler for RadarUiState {
                     / 100.0;
             }
         }
-        self.persist_layout(None);
+        self.schedule_persist_layout(ctx);
         self.step_and_render(ctx, true);
     }
 
     fn on_destroy(&mut self, ctx: &mut LayeredWindowCtx<'_>) {
         self.ensure_anim_timer(ctx, false);
         self.ensure_lease_timer(ctx, false);
+        self.flush_pending_persist(ctx);
         self.pixmap = None;
         self.clip_mask = None;
+        self.clip_mask_size = (0, 0);
+        self.fallback_mask = None;
+        self.fallback_mask_size = (0, 0);
+        self.cached_map_meta = None;
+        self.n_badge_cache = None;
+        self.floor_pill_cache = None;
+        self.last_presented_rect = None;
+        self.last_presented_alpha = None;
+        self.last_rendered_sig = None;
         self.bank.lock().unwrap_or_else(|e| e.into_inner()).clear();
     }
 }
@@ -2596,6 +3078,12 @@ impl RadarMapController {
             pixmap: None,
             clip_mask: None,
             clip_mask_size: (0, 0),
+            fallback_mask: None,
+            fallback_mask_size: (0, 0),
+            cached_map_meta: None,
+            n_badge_cache: None,
+            floor_pill_cache: None,
+            badge_cache_dpi_q: 0,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -2606,8 +3094,11 @@ impl RadarMapController {
             last_anim_ts: None,
             anim_timer_active: false,
             lease_timer_active: false,
+            pending_persist: false,
             hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
+            last_presented_alpha: None,
+            last_rendered_sig: None,
             last_forced_wda_exclude: None,
             last_effective_alpha: 240,
             live_interaction_rect: None,
@@ -2678,7 +3169,7 @@ impl RadarMapController {
                     .scene_fresh_at_s
                     .is_some_and(|t0| now_s - t0 <= RADAR_LEASE_MS as f64 / 1000.0);
             (
-                choose_radar_frame(
+                choose_radar_frame_arc(
                     g.scene.as_ref(),
                     scene_fresh,
                     g.edit_mode,
@@ -2736,7 +3227,7 @@ impl RadarMapController {
         {
             let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             g.capture_visible = scene.capture_visible;
-            g.scene = Some(scene);
+            g.scene = Some(Arc::new(scene));
             g.last_scene_at = Some(Instant::now());
             g.scene_seq = g.scene_seq.wrapping_add(1);
         }
@@ -2767,6 +3258,28 @@ impl RadarMapController {
         }
         if self.host.is_thread_running() {
             let _ = self.host.post_message(WM_APP_RADAR_EDIT, 0, 0);
+        }
+    }
+
+    /// Refreshes localized edit-mode hint and placeholder status live (e.g. after switching language).
+    pub fn refresh_edit_texts(&self, edit_hint: String, status: String) {
+        if self.closed.load(Ordering::Acquire) {
+            return;
+        }
+        {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(ref mut scene) = g.scene {
+                let mut next = (**scene).clone();
+                next.edit_hint = edit_hint.clone();
+                g.scene = Some(Arc::new(next));
+            }
+            if let Some(ref mut ph) = g.edit_placeholder {
+                ph.edit_hint = edit_hint;
+                ph.status = status;
+            }
+        }
+        if self.host.is_thread_running() {
+            let _ = self.host.post_message(WM_APP_RADAR_UPDATE, 0, 0);
         }
     }
 
@@ -2934,6 +3447,12 @@ impl HeadlessRadarRenderer {
             pixmap: None,
             clip_mask: None,
             clip_mask_size: (0, 0),
+            fallback_mask: None,
+            fallback_mask_size: (0, 0),
+            cached_map_meta: None,
+            n_badge_cache: None,
+            floor_pill_cache: None,
+            badge_cache_dpi_q: 0,
             smooth_wx: None,
             smooth_wy: None,
             smooth_vx: 0.0,
@@ -2944,8 +3463,11 @@ impl HeadlessRadarRenderer {
             last_anim_ts: None,
             anim_timer_active: false,
             lease_timer_active: false,
+            pending_persist: false,
             hover_fade: HoverFadeController::default(),
             last_presented_rect: None,
+            last_presented_alpha: None,
+            last_rendered_sig: None,
             last_forced_wda_exclude: None,
             last_effective_alpha: 240,
             live_interaction_rect: None,
@@ -3053,13 +3575,12 @@ fn is_pin_same_floor(pin: &RadarPin, player_ug: bool, player_fid: Option<&str>) 
     }
 }
 
-fn resolve_active_floor_overlay(
-    db: &MultimapDb,
+fn resolve_active_floor_overlay_from_records<'a>(
+    records: &'a [FloorOverlayRecord],
     scene: &RadarScene,
     rx: f64,
     ry: f64,
-) -> Option<FloorOverlayRecord> {
-    let records = db.floor_overlays_for_map(scene.map_id);
+) -> Option<&'a FloorOverlayRecord> {
     if records.is_empty() {
         return None;
     }
@@ -3068,15 +3589,15 @@ fn resolve_active_floor_overlay(
             .iter()
             .find(|r| r.group_id == gid && r.floor_id == fid)
     {
-        return Some(rec.clone());
+        return Some(rec);
     }
     if let Some(fid) = scene.floor_id
         && let Some(rec) = records.iter().find(|r| r.floor_id == fid)
     {
-        return Some(rec.clone());
+        return Some(rec);
     }
     // Fallback: closest overlapping floor containing `(rx, ry)`.
-    records.into_iter().find(|r| {
+    records.iter().find(|r| {
         let (min_lng, max_lng, min_lat, max_lat) = r.overlay.bounds();
         rx >= min_lng - 25.0 && rx <= max_lng + 25.0 && ry >= min_lat - 25.0 && ry <= max_lat + 25.0
     })
@@ -3645,14 +4166,15 @@ fn draw_target_beacon_ring(
     cy: f32,
     radius: f32,
     accent: [u8; 4],
+    dpi_scale: f32,
     mask: Option<&Mask>,
 ) {
     let [r, g, b, _] = accent;
     for (rad, col, width) in [
-        (radius + 3.0, [r, g, b, 85], 6.0),
-        (radius, [2, 6, 23, 165], 3.4),
-        (radius, [255, 255, 255, 240], 1.8),
-        (radius + 3.8, [r, g, b, 235], 1.8),
+        (radius + 3.0 * dpi_scale, [r, g, b, 85], 6.0 * dpi_scale),
+        (radius, [2, 6, 23, 165], 3.4 * dpi_scale),
+        (radius, [255, 255, 255, 240], 1.8 * dpi_scale),
+        (radius + 3.8 * dpi_scale, [r, g, b, 235], 1.8 * dpi_scale),
     ] {
         if let Some(circle) = PathBuilder::from_circle(cx, cy, rad) {
             let mut p = Paint {
@@ -3720,12 +4242,15 @@ fn draw_player_fov_and_arrow(
     cy: f32,
     cam_deg: f64,
     body_deg: f64,
+    dpi_scale: f32,
     mask: Option<&Mask>,
 ) {
-    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV) with antique-gold outer rim.
+    // 1. Translucent cyan camera FOV cone (`0° = North`, clockwise, ~84° FOV) with dark-cased gold rim.
     let cam_rad = (cam_deg - 90.0).to_radians() as f32;
     let spread = 42.0f32.to_radians();
-    for (cone_r, alpha) in [(50.0f32, 34u8), (32.0f32, 36u8)] {
+    let outer_r = 50.0 * dpi_scale;
+    let inner_r = 32.0 * dpi_scale;
+    for (cone_r, alpha) in [(outer_r, 44u8), (inner_r, 46u8)] {
         let mut cone_pb = PathBuilder::new();
         cone_pb.move_to(cx, cy);
         let steps = 12;
@@ -3746,8 +4271,8 @@ fn draw_player_fov_and_arrow(
     let mut arc_pb = PathBuilder::new();
     for i in 0..=16 {
         let a = cam_rad - spread + (2.0 * spread) * (i as f32 / 16.0);
-        let px = cx + a.cos() * 50.0;
-        let py = cy + a.sin() * 50.0;
+        let px = cx + a.cos() * outer_r;
+        let py = cy + a.sin() * outer_r;
         if i == 0 {
             arc_pb.move_to(px, py);
         } else {
@@ -3755,13 +4280,26 @@ fn draw_player_fov_and_arrow(
         }
     }
     if let Some(arc_path) = arc_pb.finish() {
+        let mut cp = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        cp.set_color_rgba8(10, 14, 22, 185);
+        let cs = Stroke {
+            width: 2.6 * dpi_scale,
+            line_cap: LineCap::Round,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&arc_path, &cp, &cs, Transform::identity(), mask);
+
         let mut gp = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        gp.set_color_rgba8(211, 188, 142, 175);
+        gp.set_color_rgba8(211, 188, 142, 220);
         let gs = Stroke {
-            width: 1.2,
+            width: 1.3 * dpi_scale,
+            line_cap: LineCap::Round,
             ..Stroke::default()
         };
         pm.stroke_path(&arc_path, &gp, &gs, Transform::identity(), mask);
@@ -3772,7 +4310,7 @@ fn draw_player_fov_and_arrow(
         pm,
         cx,
         cy,
-        11.5,
+        11.5 * dpi_scale,
         (body_deg as f32).to_radians(),
         crate::star_dart::StarDartStyle::PLAYER,
         Transform::identity(),
@@ -3797,47 +4335,67 @@ fn draw_inner_vignette(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32,
     }
 }
 
-fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32, edit_mode: bool) {
+fn draw_celestial_frame(
+    pm: &mut Pixmap,
+    pad: f32,
+    wf: f32,
+    hf: f32,
+    radius: f32,
+    dpi_scale: f32,
+    edit_mode: bool,
+) {
     // Inner subtle dark liner
+    let liner_off = 0.8 * dpi_scale;
     if let Some(inner_path) = build_rounded_rect_path(
-        pad + 0.8,
-        pad + 0.8,
-        (wf - (pad + 0.8) * 2.0).max(4.0),
-        (hf - (pad + 0.8) * 2.0).max(4.0),
-        (radius - 0.5).max(1.0),
+        pad + liner_off,
+        pad + liner_off,
+        (wf - (pad + liner_off) * 2.0).max(4.0),
+        (hf - (pad + liner_off) * 2.0).max(4.0),
+        (radius - 0.5 * dpi_scale).max(1.0),
     ) {
         let mut p = Paint {
             anti_alias: true,
             ..Default::default()
         };
-        p.set_color_rgba8(10, 14, 22, 145);
+        p.set_color_rgba8(10, 14, 22, 175);
         let st = Stroke {
-            width: 0.9,
+            width: 1.1 * dpi_scale,
             ..Stroke::default()
         };
         pm.stroke_path(&inner_path, &p, &st, Transform::identity(), None);
     }
 
-    // Outer ultra-thin warm champagne-gold Genshin hairline (#D3BC8E)
+    // Outer dark halo + warm champagne-gold Genshin hairline (#D3BC8E) for snow/cave contrast
     if let Some(border_path) =
         build_rounded_rect_path(pad, pad, (wf - pad * 2.0).max(4.0), (hf - pad * 2.0).max(4.0), radius)
     {
+        let mut hp = Paint {
+            anti_alias: true,
+            ..Default::default()
+        };
+        hp.set_color_rgba8(6, 9, 16, 155);
+        let hs = Stroke {
+            width: (if edit_mode { 3.2 } else { 2.3 }) * dpi_scale,
+            ..Stroke::default()
+        };
+        pm.stroke_path(&border_path, &hp, &hs, Transform::identity(), None);
+
         let mut p = Paint {
             anti_alias: true,
             ..Default::default()
         };
         if edit_mode {
-            p.set_color_rgba8(245, 208, 128, 225);
+            p.set_color_rgba8(245, 208, 128, 235);
             let st = Stroke {
-                width: 1.8,
-                dash: tiny_skia::StrokeDash::new(vec![7.0, 4.0], 0.0),
+                width: 1.8 * dpi_scale,
+                dash: tiny_skia::StrokeDash::new(vec![7.0 * dpi_scale, 4.0 * dpi_scale], 0.0),
                 ..Stroke::default()
             };
             pm.stroke_path(&border_path, &p, &st, Transform::identity(), None);
         } else {
-            p.set_color_rgba8(211, 188, 142, 102);
+            p.set_color_rgba8(211, 188, 142, 172);
             let st = Stroke {
-                width: 1.1,
+                width: 1.15 * dpi_scale,
                 ..Stroke::default()
             };
             pm.stroke_path(&border_path, &p, &st, Transform::identity(), None);
@@ -3845,8 +4403,8 @@ fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32
     }
 
     // 4 delicate corner accent ticks (or prominent resize handles in Edit Mode).
-    let tick = if edit_mode { 11.0 } else { 6.0 };
-    let inset = pad + 4.5;
+    let tick = (if edit_mode { 11.0 } else { 6.0 }) * dpi_scale;
+    let inset = pad + 4.5 * dpi_scale;
     let corners = [
         (inset, inset, 1.0f32, 1.0f32),
         (wf - inset, inset, -1.0, 1.0),
@@ -3860,10 +4418,10 @@ fn draw_celestial_frame(pm: &mut Pixmap, pad: f32, wf: f32, hf: f32, radius: f32
     if edit_mode {
         p.set_color_rgba8(251, 191, 36, 235);
     } else {
-        p.set_color_rgba8(236, 229, 216, 118);
+        p.set_color_rgba8(236, 229, 216, 155);
     }
     let st = Stroke {
-        width: if edit_mode { 2.2 } else { 1.1 },
+        width: (if edit_mode { 2.2 } else { 1.15 }) * dpi_scale,
         line_cap: LineCap::Round,
         ..Stroke::default()
     };
@@ -3913,6 +4471,35 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
                         .map(str::trim)
                         .filter(|s| s.starts_with("https://"))
                         .map(|s| cap_radar_str(s, 512))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let names: Vec<String> = val
+        .get("names")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_RADAR_ICON_URLS)
+                .map(|v| {
+                    v.as_str()
+                        .map(|s| cap_radar_str(s.trim(), 128))
+                        .unwrap_or_default()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    let categories: Vec<String> = val
+        .get("categories")
+        .and_then(serde_json::Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .take(MAX_RADAR_ICON_URLS)
+                .map(|v| {
+                    v.as_str()
+                        .or_else(|| v.get("name").and_then(serde_json::Value::as_str))
+                        .map(|s| cap_radar_str(s.trim(), 128))
+                        .unwrap_or_default()
                 })
                 .collect()
         })
@@ -3972,6 +4559,20 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
             }
             _ => None,
         };
+        let category = match row.get(11) {
+            Some(serde_json::Value::Number(n)) => n
+                .as_i64()
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| categories.get(idx).cloned())
+                .unwrap_or_default(),
+            Some(serde_json::Value::String(s)) => cap_radar_str(s.trim(), 128),
+            _ => row
+                .get(6)
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|idx| usize::try_from(idx).ok())
+                .and_then(|idx| names.get(idx).cloned())
+                .unwrap_or_default(),
+        };
         out.push(RadarPin {
             id,
             lat,
@@ -3983,6 +4584,7 @@ pub fn parse_radar_pins_payload(val: &serde_json::Value) -> (i32, Vec<RadarPin>)
             is_underground,
             icon_sign,
             z_level,
+            category,
         });
     }
     (map_id, out)
@@ -4105,7 +4707,7 @@ mod tests {
 
     #[test]
     fn default_bottom_right_rect_covers_uid_and_avoids_cv_zones() {
-        for (gw, gh) in [(1920, 1080), (2560, 1440), (3440, 1440)] {
+        for (gw, gh) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
             let game = RectI32 {
                 x: 0,
                 y: 0,
@@ -4275,8 +4877,10 @@ mod tests {
                 is_underground: true,
                 icon_sign: 1,
                 z_level: 0,
+                category: String::new(),
             }]),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: Some(RadarTargetHint {
                 id: "99".to_owned(),
                 lat: -10.0,
@@ -4335,6 +4939,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(Vec::new()),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
@@ -4403,6 +5008,7 @@ mod tests {
             is_underground,
             icon_sign: if is_underground { 1 } else { 0 },
             z_level: 0,
+            category: String::new(),
         };
         let layerless_ug = mk(true, None);
         let blank_fid_ug = mk(true, Some("  "));
@@ -4447,6 +5053,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(Vec::new()),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(vec![
@@ -4541,6 +5148,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(Vec::new()),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(vec![
@@ -4710,8 +5318,10 @@ mod tests {
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
+                category: String::new(),
             }]),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
@@ -4783,6 +5393,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(pins),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
@@ -4966,8 +5577,10 @@ mod tests {
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
+                category: String::new(),
             }]),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
@@ -5089,6 +5702,7 @@ mod tests {
                 is_underground: false,
                 icon_sign: 0,
                 z_level: 0,
+                category: String::new(),
             })
             .collect();
         let scene = RadarScene {
@@ -5111,6 +5725,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(many_pins),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: None,
             route_anchor: None,
             route_legs: Arc::new(Vec::new()),
@@ -5316,6 +5931,7 @@ mod tests {
             is_underground: false,
             icon_sign: 0,
             z_level: 0,
+            category: String::new(),
         };
         let make_scene = |locked: bool| RadarScene {
             game_rect: RectI32 {
@@ -5337,6 +5953,7 @@ mod tests {
             floor_short: String::new(),
             pins: Arc::new(vec![pin.clone()]),
             excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
             target: Some(RadarTargetHint {
                 id: "777".to_owned(),
                 lat: -45.0,
@@ -5360,7 +5977,10 @@ mod tests {
         let (w2, h2, rgba_locked) = renderer
             .render_scene_rgba(&make_scene(true), 320, 240, 0.0, false)
             .expect("render locked scene");
-        assert_eq!((w, h), (w2, h2));
+        assert_eq!(
+            (w, h),
+            (w2, h2)
+        );
         assert_ne!(rgba_auto, rgba_locked);
 
         let (tx, ty) = world_to_radar_px(
@@ -5629,6 +6249,7 @@ mod tests {
                 floor_short: String::new(),
                 pins: Arc::new(vec![pin]),
                 excluded_ids: Arc::new(HashSet::new()),
+                focus_keys: Arc::new(HashSet::new()),
                 target: target_locked.then_some(RadarTargetHint {
                     id: tid,
                     lat: 0.0,
@@ -5657,6 +6278,7 @@ mod tests {
             is_underground: false,
             icon_sign: 0,
             z_level: 0,
+            category: String::new(),
         };
         let mut pin_b2 = pin_surface.clone();
         pin_b2.id = "p_b2".to_owned();
@@ -5843,6 +6465,294 @@ mod tests {
         assert!(
             locked_gold >= 30,
             "locked selected marker must emit vivid gold reticle/crown pixels, got {locked_gold}"
+        );
+    }
+
+    #[test]
+    fn radar_headless_reuses_map_meta_and_micro_badge_caches() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut r = HeadlessRadarRenderer::new(assets);
+        let mut scene = RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 100.0,
+            world_y: 120.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(45.0),
+            camera_heading: Some(45.0),
+            is_underground: true,
+            group_id: Some(1),
+            floor_id: Some(10),
+            floor_short: "B1".to_owned(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+
+        let sig1 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("first render");
+        let meta_ptr_1 = Arc::as_ptr(r.ui.cached_map_meta.as_ref().expect("map meta cached"));
+        let n_ptr_1 = r
+            .ui
+            .n_badge_cache
+            .as_ref()
+            .expect("n badge cached")
+            .1
+            .data()
+            .as_ptr();
+        let pill_ptr_1 = r
+            .ui
+            .floor_pill_cache
+            .as_ref()
+            .expect("floor pill cached")
+            .1
+            .data()
+            .as_ptr();
+
+        // Identical scene and floor_short: signature, Arc<CachedMapMeta>, and both micro-badge buffers stay reused.
+        let sig2 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        assert_eq!(sig1, sig2);
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("second render");
+        let meta_ptr_2 = Arc::as_ptr(r.ui.cached_map_meta.as_ref().expect("map meta still cached"));
+        let n_ptr_2 = r.ui.n_badge_cache.as_ref().unwrap().1.data().as_ptr();
+        let pill_ptr_2 = r.ui.floor_pill_cache.as_ref().unwrap().1.data().as_ptr();
+        assert!(std::ptr::eq(meta_ptr_1, meta_ptr_2));
+        assert!(std::ptr::eq(n_ptr_1, n_ptr_2));
+        assert!(std::ptr::eq(pill_ptr_1, pill_ptr_2));
+
+        // Changing floor_short updates signature and floor pill cache while keeping map_meta and N badge cached.
+        scene.floor_short = "B2".to_owned();
+        let sig3 = frame_render_signature(
+            320,
+            260,
+            &scene,
+            scene.world_x,
+            scene.world_y,
+            45.0,
+            45.0,
+            DEFAULT_RADAR_ZOOM,
+            false,
+            None,
+            1,
+            1,
+        );
+        assert_ne!(sig1, sig3);
+        let _ = r
+            .render_scene(&scene, 320, 260, DEFAULT_RADAR_ZOOM, false)
+            .expect("third render");
+        assert!(std::ptr::eq(
+            meta_ptr_1,
+            Arc::as_ptr(r.ui.cached_map_meta.as_ref().unwrap())
+        ));
+        assert!(std::ptr::eq(
+            n_ptr_1,
+            r.ui.n_badge_cache.as_ref().unwrap().1.data().as_ptr()
+        ));
+        assert_eq!(r.ui.floor_pill_cache.as_ref().unwrap().0, "B2");
+    }
+
+    #[test]
+    fn underground_overlay_screen_box_matches_scaled_projection() {
+        let rec = FloorOverlayRecord {
+            map_id: 2,
+            group_id: 1,
+            floor_id: 10,
+            floor_index: 0,
+            floor_short: "B1".to_owned(),
+            floor_name: "B1".to_owned(),
+            overlay: gh_core::multimap::FloorOverlayMeta {
+                url: "https://example.invalid/ov.png".to_owned(),
+                l_x: -100.0,
+                r_x: 100.0,
+                l_y: -80.0,
+                r_y: 80.0,
+                reflect_y: Some(true),
+                ..Default::default()
+            },
+            lx: -100.0,
+            rx: 100.0,
+            ly: -80.0,
+            ry: 80.0,
+        };
+        let zoom = 0.37f64;
+        let a = underground_overlay_screen_box(&rec, 12.5, -7.25, zoom, 160.0, 130.0);
+        let b = underground_overlay_screen_box_scaled(
+            &rec,
+            12.5,
+            -7.25,
+            2f64.powf(zoom),
+            160.0,
+            130.0,
+        );
+        assert_eq!(a, b);
+    }
+
+    #[test]
+    fn focus_keys_dim_unstarred_pins_while_keeping_starred_and_target_opaque() {
+        let payload = serde_json::json!({
+            "map_id": 2,
+            "names": ["Anemoculus", "Common Chest"],
+            "categories": ["Oculus", "Chest"],
+            "pins": [
+                ["p_star", 0.0, 20.0, 5, null, 0, 0, 0, 0, 0, -1, 0],
+                ["p_dim", 0.0, -20.0, 17, null, 0, 1, 0, 0, 0, -1, 1]
+            ]
+        });
+        let (_, pins) = parse_radar_pins_payload(&payload);
+        assert_eq!(pins[0].category, "Oculus");
+        assert_eq!(pins[1].category, "Chest");
+
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut r = HeadlessRadarRenderer::new(assets);
+        let base_scene = |focus_keys: HashSet<String>| RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: false,
+            group_id: None,
+            floor_id: None,
+            floor_short: String::new(),
+            pins: Arc::new(pins.clone()),
+            excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(focus_keys),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: String::new(),
+        };
+
+        let mut focus = HashSet::new();
+        focus.insert("id:5".to_owned());
+        let (_, _, rgba_all) = r
+            .render_scene_rgba(&base_scene(HashSet::new()), 320, 240, 0.0, false)
+            .expect("render unfiltered");
+        let rgba_all = rgba_all.to_vec();
+        let (_, _, rgba_foc) = r
+            .render_scene_rgba(&base_scene(focus), 320, 240, 0.0, false)
+            .expect("render focused");
+        assert_ne!(rgba_all, rgba_foc, "focus_keys must visibly dim unfocused pins");
+    }
+
+    #[test]
+    fn radar_badges_scale_at_4k_and_measure_wide_floor_labels() {
+        let assets: Arc<dyn RadarAssetSource> = Arc::new(MockRadarAssets::new());
+        let mut r = HeadlessRadarRenderer::new(assets);
+        let mk_scene = |gw: i32, gh: i32, floor: &str| RadarScene {
+            game_rect: RectI32 {
+                x: 0,
+                y: 0,
+                width: gw,
+                height: gh,
+            },
+            map_id: 2,
+            world_x: 0.0,
+            world_y: 0.0,
+            vx: 0.0,
+            vy: 0.0,
+            body_heading: Some(0.0),
+            camera_heading: Some(0.0),
+            is_underground: true,
+            group_id: Some(1),
+            floor_id: Some(10),
+            floor_short: floor.to_owned(),
+            pins: Arc::new(Vec::new()),
+            excluded_ids: Arc::new(HashSet::new()),
+            focus_keys: Arc::new(HashSet::new()),
+            target: None,
+            route_anchor: None,
+            route_legs: Arc::new(Vec::new()),
+            capture_visible: false,
+            edit_hint: "Hold Alt + drag to move".to_owned(),
+        };
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "B1"), 420, 300, DEFAULT_RADAR_ZOOM, true)
+            .expect("1080p render");
+        let n_1080_w = r.ui.n_badge_cache.as_ref().expect("n badge").1.width();
+        let pill_1080_w = r.ui.floor_pill_cache.as_ref().expect("floor pill").1.width();
+
+        let _ = r
+            .render_scene(&mk_scene(3840, 2160, "B1"), 840, 600, DEFAULT_RADAR_ZOOM, true)
+            .expect("4k render");
+        let n_4k_w = r.ui.n_badge_cache.as_ref().expect("n badge 4k").1.width();
+        let pill_4k_w = r.ui.floor_pill_cache.as_ref().expect("floor pill 4k").1.width();
+        assert!(
+            n_4k_w > n_1080_w * 3 / 2,
+            "expected 4K N badge wider than 1080p ({n_4k_w} vs {n_1080_w})"
+        );
+        assert!(
+            pill_4k_w > pill_1080_w * 3 / 2,
+            "expected 4K floor pill wider than 1080p ({pill_4k_w} vs {pill_1080_w})"
+        );
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "Подз. B2"), 420, 300, DEFAULT_RADAR_ZOOM, false)
+            .expect("wide cyrillic floor render");
+        let pill_ru_w = r.ui.floor_pill_cache.as_ref().expect("ru pill").1.width();
+        assert!(
+            pill_ru_w > pill_1080_w + 16,
+            "expected measured floor pill to widen for Cyrillic label ({pill_ru_w} vs {pill_1080_w})"
+        );
+
+        let _ = r
+            .render_scene(&mk_scene(1920, 1080, "地下2階"), 420, 300, DEFAULT_RADAR_ZOOM, false)
+            .expect("cjk floor render");
+        let pill_ja_w = r.ui.floor_pill_cache.as_ref().expect("ja pill").1.width();
+        assert!(
+            pill_ja_w > pill_1080_w + 10,
+            "expected measured floor pill to widen for Japanese label ({pill_ja_w} vs {pill_1080_w})"
         );
     }
 }

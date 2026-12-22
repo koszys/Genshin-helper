@@ -31,6 +31,31 @@
     return node;
   }
 
+  function armInlineConfirm(btn, getIdleLabel, getConfirmLabel, onConfirm) {
+    if (!btn) return;
+    let timer = null;
+    const disarm = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      delete btn.dataset.confirmArmed;
+      btn.classList.remove('is-confirm-armed');
+      btn.textContent = getIdleLabel();
+    };
+    btn.addEventListener('click', async () => {
+      if (btn.dataset.confirmArmed !== '1') {
+        btn.dataset.confirmArmed = '1';
+        btn.classList.add('is-confirm-armed');
+        btn.textContent = getConfirmLabel();
+        timer = setTimeout(disarm, 3000);
+        return;
+      }
+      disarm();
+      await onConfirm();
+    });
+  }
+
   function mapLevelToClass(level) {
     if (level === 'ok' || level === 'success') return 'is-success';
     if (level === 'err' || level === 'error') return 'is-error';
@@ -38,7 +63,7 @@
     return '';
   }
 
-  function showBanner(msg, level = 'info') {
+  function showBanner(msg, level = 'info', progress = null) {
     const box = document.getElementById('global-banner');
     if (!box) return;
     if (!msg) {
@@ -49,8 +74,36 @@
     }
     const cls = mapLevelToClass(level);
     box.className = cls ? `banner ${cls}` : 'banner';
-    box.textContent = msg;
+    const textNode = el('span', 'banner-msg', msg);
+    if (progress && typeof progress.total === 'number' && progress.total > 0) {
+      const pct = Math.max(0, Math.min(100, Math.round((Number(progress.done || 0) / progress.total) * 100)));
+      const track = el('div', 'banner-progress');
+      track.setAttribute('role', 'progressbar');
+      track.setAttribute('aria-valuemin', '0');
+      track.setAttribute('aria-valuemax', '100');
+      track.setAttribute('aria-valuenow', String(pct));
+      const fill = el('div', 'banner-progress-fill');
+      fill.style.width = `${pct}%`;
+      track.appendChild(fill);
+      box.replaceChildren(textNode, track);
+    } else {
+      box.replaceChildren(textNode);
+    }
     box.hidden = false;
+  }
+
+  function inferRespawnHoursClient(title, filename) {
+    const hay = `${title || ''} ${filename || ''}`.toLowerCase();
+    if (/artifact|investigation|dogfood|fodder|di vat|di vật|tdv|圣遗物|狗粮|聖遺物|артефакт/.test(hay)) return 12;
+    if (/mora|elite|monster|mob|quai|quái|锄地|精英|摩拉|モラ|精鋭|мора|элит/.test(hay)) return 24;
+    if (/mineral|crystal|ore|mining|quang|quặng|khoang|khoáng|矿|水晶|鉱石|руда|кристалл/.test(hay)) return 72;
+    return 48;
+  }
+
+  function resolveRespawnHours(r) {
+    const n = Number(r && r.respawn_hours);
+    if (Number.isFinite(n) && n > 0) return n;
+    return inferRespawnHoursClient(r && r.title, r && r.filename);
   }
 
   function showToast(msg, level = 'info', durationMs = 3600) {
@@ -194,10 +247,16 @@
   let loadedPinMapId = 2;
   let loadedPinProvider = 'hoyolab';
   let communityPacks = [];
+  let communityTotalCount = 0;
+  let communityHasMore = false;
+  let communitySearchHint = '';
+  let communityLoadingMore = false;
   let communityFetchedOnce = false;
+  let engineOnline = false;
   let activeRouteStatus = null;
   let activePreviewPack = null;
   let activePreviewData = null;
+  let previewReturnFocusEl = null;
 
   // Header & Status elements
   const btnLangToggle = document.getElementById('btn-lang-toggle');
@@ -216,8 +275,11 @@
   function syncLangTogglePill() {
     if (!btnLangToggle || !window.GHI18n) return;
     const lang = window.GHI18n.getLang();
+    btnLangToggle.dataset.lang = lang;
     for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      opt.classList.toggle('is-active', opt.getAttribute('data-lang-opt') === lang);
+      const act = opt.getAttribute('data-lang-opt') === lang;
+      opt.classList.toggle('is-active', act);
+      opt.setAttribute('aria-checked', act ? 'true' : 'false');
     }
   }
 
@@ -227,6 +289,7 @@
       apiRequest('/route', 'GET')
     ]);
     const online = Boolean(stRes && stRes.ok);
+    engineOnline = online;
     if (dotEngine) {
       dotEngine.className = `dot ${online ? 'is-ok' : 'is-err'}`;
     }
@@ -344,20 +407,25 @@
   }
 
   if (btnResetActiveTop) {
-    btnResetActiveTop.addEventListener('click', async () => {
-      btnResetActiveTop.disabled = true;
-      const res = await apiRequest('/route', 'POST', { action: 'reset' });
-      btnResetActiveTop.disabled = false;
-      if (res && res.ok) {
-        showToast(t('routes.msg.reset_ok'), 'ok');
-        showBanner(t('routes.msg.reset_ok'), 'ok');
-        await Promise.all([refreshStatus(), loadSavedLibrary()]);
-      } else {
-        const err = formatApiError(res && res.error);
-        showBanner(err, 'err');
-        showToast(err, 'err');
+    armInlineConfirm(
+      btnResetActiveTop,
+      () => t('routes.lib.reset_btn'),
+      () => t('routes.lib.reset_confirm'),
+      async () => {
+        btnResetActiveTop.disabled = true;
+        const res = await apiRequest('/route', 'POST', { action: 'reset' });
+        btnResetActiveTop.disabled = false;
+        if (res && res.ok) {
+          showToast(t('routes.msg.reset_ok'), 'ok');
+          showBanner(t('routes.msg.reset_ok'), 'ok');
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
+        } else {
+          const err = formatApiError(res && res.error);
+          showBanner(err, 'err');
+          showToast(err, 'err');
+        }
       }
-    });
+    );
   }
 
   if (btnSaveActiveTop) {
@@ -425,6 +493,21 @@
       return false;
     });
     if (filtered.length === 0) {
+      if (!engineOnline && savedRoutes.length === 0 && !q) {
+        const offCard = el('div', 'offline-state-card');
+        offCard.appendChild(el('p', 'offline-state-title', t('routes.lib.offline_title')));
+        offCard.appendChild(el('p', 'offline-state-desc', t('routes.lib.offline_desc')));
+        const retryBtn = el('button', 'btn btn-primary btn-sm', t('routes.lib.retry_btn'));
+        retryBtn.type = 'button';
+        retryBtn.addEventListener('click', async () => {
+          retryBtn.disabled = true;
+          await Promise.all([refreshStatus(), loadSavedLibrary()]);
+          retryBtn.disabled = false;
+        });
+        offCard.appendChild(retryBtn);
+        libList.replaceChildren(offCard);
+        return;
+      }
       const empty = el('div', 'empty-state');
       empty.appendChild(el('p', 'empty-title', t('routes.lib.empty')));
       libList.replaceChildren(empty);
@@ -442,6 +525,29 @@
       badges.appendChild(el('span', 'badge', t('routes.badge.sections', { count: Number(r.section_count || 0) })));
       badges.appendChild(el('span', 'badge badge--teal', t('routes.badge.stops', { count: Number(r.collectible_count || 0) })));
       if (r.repeatable) badges.appendChild(el('span', 'badge badge--brass', t('routes.lib.repeatable_badge')));
+      const lastCompletedAt = Number(r.last_completed_at_ms || 0);
+      if (lastCompletedAt > 0 && Number.isFinite(lastCompletedAt)) {
+        const ageMs = Math.max(0, Date.now() - lastCompletedAt);
+        const ageLabel = ageMs < 3600000
+          ? t('page.route.age_min', { n: Math.max(1, Math.floor(ageMs / 60000)) })
+          : (ageMs < 72 * 3600000
+            ? t('page.route.age_hour', { n: Math.max(1, Math.floor(ageMs / 3600000)) })
+            : t('page.route.age_day', { n: Math.max(1, Math.floor(ageMs / 86400000)) }));
+        const respawnMs = resolveRespawnHours(r) * 3600000;
+        const doneBadge = el(
+          'span',
+          (r.repeatable && ageMs >= respawnMs) ? 'badge badge--teal' : 'badge',
+          `✓ ${ageLabel}`
+        );
+        try {
+          doneBadge.title = t('routes.lib.last_done_title', {
+            time: new Date(lastCompletedAt).toLocaleString(),
+          });
+        } catch (_) {
+          doneBadge.title = ageLabel;
+        }
+        badges.appendChild(doneBadge);
+      }
       if (r.provider) badges.appendChild(el('span', 'badge', r.provider));
       head.appendChild(badges);
 
@@ -484,20 +590,25 @@
       if (doneStops > 0 || r.is_active) {
         btnReset = el('button', 'btn btn-neutral btn-sm', t('routes.lib.reset_btn'));
         btnReset.type = 'button';
-        btnReset.addEventListener('click', async () => {
-          btnReset.disabled = true;
-          const res = await apiRequest('/route', 'POST', { action: 'reset_saved', filename: r.filename });
-          btnReset.disabled = false;
-          if (res && res.ok) {
-            showBanner(t('routes.msg.reset_ok'), 'ok');
-            showToast(t('routes.msg.reset_ok'), 'ok');
-            await Promise.all([refreshStatus(), loadSavedLibrary()]);
-          } else {
-            const err = formatApiError(res && res.error);
-            showBanner(err, 'err');
-            showToast(err, 'err');
+        armInlineConfirm(
+          btnReset,
+          () => t('routes.lib.reset_btn'),
+          () => t('routes.lib.reset_confirm'),
+          async () => {
+            btnReset.disabled = true;
+            const res = await apiRequest('/route', 'POST', { action: 'reset_saved', filename: r.filename });
+            btnReset.disabled = false;
+            if (res && res.ok) {
+              showBanner(t('routes.msg.reset_ok'), 'ok');
+              showToast(t('routes.msg.reset_ok'), 'ok');
+              await Promise.all([refreshStatus(), loadSavedLibrary()]);
+            } else {
+              const err = formatApiError(res && res.error);
+              showBanner(err, 'err');
+              showToast(err, 'err');
+            }
           }
-        });
+        );
       }
 
       const btnExp = el('button', 'btn btn-secondary btn-sm', t('routes.lib.export_btn'));
@@ -522,21 +633,26 @@
 
       const btnDel = el('button', 'btn btn-danger btn-sm', t('routes.lib.delete_btn'));
       btnDel.type = 'button';
-      btnDel.addEventListener('click', async () => {
-        btnDel.disabled = true;
-        const res = await apiRequest('/route', 'POST', { action: 'delete_saved', filename: r.filename });
-        btnDel.disabled = false;
-        if (res && res.ok) {
-          const msg = t('routes.msg.deleted', { file: r.filename });
-          showBanner(msg, 'info');
-          showToast(msg, 'info', 2200);
-          await Promise.all([refreshStatus(), loadSavedLibrary()]);
-        } else {
-          const err = formatApiError(res && res.error);
-          showBanner(err, 'err');
-          showToast(err, 'err');
+      armInlineConfirm(
+        btnDel,
+        () => t('routes.lib.delete_btn'),
+        () => t('routes.lib.delete_confirm'),
+        async () => {
+          btnDel.disabled = true;
+          const res = await apiRequest('/route', 'POST', { action: 'delete_saved', filename: r.filename });
+          btnDel.disabled = false;
+          if (res && res.ok) {
+            const msg = t('routes.msg.deleted', { file: r.filename });
+            showBanner(msg, 'info');
+            showToast(msg, 'info', 2200);
+            await Promise.all([refreshStatus(), loadSavedLibrary()]);
+          } else {
+            const err = formatApiError(res && res.error);
+            showBanner(err, 'err');
+            showToast(err, 'err');
+          }
         }
-      });
+      );
 
       actions.appendChild(btnLoad);
       if (btnReset) actions.appendChild(btnReset);
@@ -660,6 +776,13 @@
     importDropzone.addEventListener('click', () => {
       importFilesInput.value = '';
       importFilesInput.click();
+    });
+    importDropzone.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        importFilesInput.value = '';
+        importFilesInput.click();
+      }
     });
     importDropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
@@ -862,7 +985,13 @@
   const commSearch = document.getElementById('comm-search');
   const btnCommRefresh = document.getElementById('btn-comm-refresh');
   const commQuickChips = document.getElementById('comm-quick-chips');
+  const commCountSummary = document.getElementById('comm-count-summary');
+  const commSearchHint = document.getElementById('comm-search-hint');
+  const commOculiSkipWrap = document.getElementById('comm-oculi-skip-wrap');
+  const commOculiSkipMarked = document.getElementById('comm-oculi-skip-marked');
   const commList = document.getElementById('comm-list');
+  const commLoadMoreWrap = document.getElementById('comm-load-more-wrap');
+  const btnCommLoadMore = document.getElementById('btn-comm-load-more');
 
   // Preview Modal elements
   const previewModal = document.getElementById('preview-modal');
@@ -881,12 +1010,15 @@
 
   function categoryBadgeLabel(cat) {
     switch (cat) {
+      case 'oculi':
       case 'artifacts':
       case 'mora':
       case 'monsters':
       case 'hoyolab':
       case 'specialties':
       case 'minerals':
+      case 'ingredients':
+      case 'other':
         return t(`routes.comm.badge_${cat}`);
       default:
         return String(cat || '');
@@ -916,6 +1048,10 @@
     if (previewModal) previewModal.hidden = true;
     activePreviewPack = null;
     activePreviewData = null;
+    if (previewReturnFocusEl && typeof previewReturnFocusEl.focus === 'function' && previewReturnFocusEl.isConnected) {
+      try { previewReturnFocusEl.focus(); } catch (_) {}
+    }
+    previewReturnFocusEl = null;
   }
 
   function syncPreviewSelectionCount() {
@@ -980,13 +1116,28 @@
       if (pRes && pRes.ok && pRes.data) {
         const total = Number(pRes.data.total || 0);
         const done = Number(pRes.data.done || 0);
-        if (total > 0 && triggerBtn) {
-          triggerBtn.textContent = t('routes.comm.downloading_progress', { done, total });
+        if (total > 0) {
+          const progText = t('routes.comm.downloading_progress', { done, total });
+          showBanner(`${titleOverride} — ${progText}`, 'info', { done, total });
+          if (triggerBtn && triggerBtn.isConnected) {
+            triggerBtn.textContent = progText;
+          }
         }
       }
     }, 350);
 
     try {
+      let excludePinIds = [];
+      let usedFullOculiFallback = false;
+      if (pack.source === 'hoyolab_oculi' && commOculiSkipMarked && commOculiSkipMarked.checked) {
+        const mRes = await sendBg({ kind: 'HOYOLAB_GET_MARKED', mapIds: [pack.map_id] });
+        const mapKey = String(pack.map_id);
+        if (mRes && mRes.ok && mRes.loggedIn && mRes.markedByMap && Array.isArray(mRes.markedByMap[mapKey])) {
+          excludePinIds = mRes.markedByMap[mapKey];
+        } else {
+          usedFullOculiFallback = true;
+        }
+      }
       const res = await apiRequest('/route', 'POST', {
         action: 'community_download',
         source: pack.source,
@@ -996,6 +1147,7 @@
         title: titleOverride,
         share_url: pack.share_url || '',
         selected_paths: selectedPaths,
+        exclude_pin_ids: excludePinIds,
         job_id: jobId,
         save: !exportOnly,
         activate: !exportOnly
@@ -1021,15 +1173,33 @@
               ? { fit: 'all', openDrawer: true, focusMapTab: true, provider: docProvider }
               : { fit: true }
           }).catch(() => {});
-          const msg = t('routes.msg.downloaded_ready', { title: docTitle, secs: secCount });
+          const excludedCount = Number(res.data.excluded_pin_count || 0);
+          const totalBefore = Number(res.data.total_pins_before_exclude || 0);
+          const msg = (pack.source === 'hoyolab_oculi' && excludedCount > 0 && totalBefore > 0)
+            ? t('routes.comm.oculi_ready_filtered', {
+                title: docTitle,
+                remaining: Math.max(0, totalBefore - excludedCount),
+                total: totalBefore,
+                secs: secCount
+              })
+            : ((pack.source === 'hoyolab_oculi' && usedFullOculiFallback)
+              ? t('routes.comm.oculi_ready_full_hint', { title: docTitle, secs: secCount })
+              : t('routes.msg.downloaded_ready', { title: docTitle, secs: secCount }));
           showBanner(msg, 'ok');
           showToast(msg, 'ok');
           await Promise.all([refreshStatus(), loadSavedLibrary()]);
         }
       } else {
-        const err = formatApiError(res && res.error);
-        showBanner(err, 'err');
-        showToast(err, 'err');
+        const rawErr = res && res.error ? String(res.error) : '';
+        if (rawErr.includes('ALL_OCULI_MARKED')) {
+          const doneMsg = t('routes.comm.oculi_all_marked', { title: pack.title || titleOverride });
+          showBanner(doneMsg, 'ok');
+          showToast(doneMsg, 'ok');
+        } else {
+          const err = formatApiError(rawErr);
+          showBanner(err, 'err');
+          showToast(err, 'err');
+        }
       }
     } finally {
       pollActive = false;
@@ -1073,7 +1243,11 @@
       skNodes.push(sk);
     }
     previewBranchList.replaceChildren(...skNodes);
+    previewReturnFocusEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     previewModal.hidden = false;
+    if (btnPreviewClose && typeof btnPreviewClose.focus === 'function') {
+      try { btnPreviewClose.focus(); } catch (_) {}
+    }
 
     const res = await apiRequest('/route', 'POST', {
       action: 'community_preview',
@@ -1222,8 +1396,45 @@
     });
   }
 
+  function syncCommunityMetaBar() {
+    if (commCountSummary) {
+      if (communityTotalCount > 0) {
+        commCountSummary.textContent = t('routes.comm.count_summary', {
+          shown: communityPacks.length,
+          total: communityTotalCount
+        });
+      } else {
+        commCountSummary.textContent = '';
+      }
+    }
+    if (commSearchHint) {
+      if (communitySearchHint) {
+        commSearchHint.textContent = communitySearchHint;
+        commSearchHint.hidden = false;
+      } else {
+        commSearchHint.textContent = '';
+        commSearchHint.hidden = true;
+      }
+    }
+    if (commOculiSkipWrap) {
+      const cat = commCategory ? commCategory.value : 'all';
+      const hasOculi = cat === 'oculi' || communityPacks.some((p) => p && p.source === 'hoyolab_oculi');
+      commOculiSkipWrap.hidden = !hasOculi;
+    }
+    if (commLoadMoreWrap && btnCommLoadMore) {
+      const remaining = Math.max(0, communityTotalCount - communityPacks.length);
+      if (communityHasMore && remaining > 0) {
+        btnCommLoadMore.textContent = t('routes.comm.load_more_btn', { remaining });
+        commLoadMoreWrap.hidden = false;
+      } else {
+        commLoadMoreWrap.hidden = true;
+      }
+    }
+  }
+
   function renderCommunityCatalog() {
     if (!commList) return;
+    syncCommunityMetaBar();
     if (communityPacks.length === 0) {
       const empty = el('div', 'empty-state');
       empty.appendChild(el('p', 'empty-title', t('routes.comm.empty')));
@@ -1257,10 +1468,16 @@
       if (pack.subtitle) head.appendChild(el('div', 'route-item-sub', pack.subtitle));
       const badges = el('div', 'badge-row');
       badges.appendChild(el('span', 'badge badge--brass', mapLabel(pack.map_id)));
-      badges.appendChild(el('span', 'badge', pack.source === 'hoyolab' ? 'HoYoLAB' : 'BetterGI'));
+      const srcBadge = pack.source === 'hoyolab'
+        ? 'HoYoLAB'
+        : (pack.source === 'hoyolab_oculi' ? t('routes.comm.src_oculi') : 'BetterGI');
+      badges.appendChild(el('span', 'badge', srcBadge));
       if (pack.category) badges.appendChild(el('span', 'badge badge--teal', categoryBadgeLabel(pack.category)));
       if (Number(pack.section_hint || 0) > 0) {
-        badges.appendChild(el('span', 'badge', t('routes.badge.sections', { count: Number(pack.section_hint) })));
+        const hintKey = (pack.source === 'hoyolab_oculi' || pack.source === 'hoyolab')
+          ? 'routes.badge.stops'
+          : 'routes.badge.sections';
+        badges.appendChild(el('span', 'badge', t(hintKey, { count: Number(pack.section_hint) })));
       }
       if (pack.lang_badge) badges.appendChild(el('span', 'badge badge--lang', pack.lang_badge));
       if (pack.author) badges.appendChild(el('span', 'badge', pack.author));
@@ -1316,7 +1533,9 @@
     commList.replaceChildren(...cards);
   }
 
-  async function loadCommunityCatalog(forceRefresh) {
+  async function loadCommunityCatalog(forceRefresh, opts = {}) {
+    const append = Boolean(opts && opts.append);
+    if (append && communityLoadingMore) return;
     communityFetchedOnce = true;
     syncQuickChips();
     const category = commCategory ? commCategory.value : 'all';
@@ -1324,8 +1543,18 @@
     const mapId = Number.isFinite(rawMap) ? rawMap : 0;
     const query = commSearch ? commSearch.value.trim() : '';
     const lang = window.GHI18n ? window.GHI18n.getLang() : 'vi';
-    if (btnCommRefresh) btnCommRefresh.disabled = true;
-    renderCommunitySkeletons(6);
+    const offset = append ? communityPacks.length : 0;
+    if (append) {
+      communityLoadingMore = true;
+      if (btnCommLoadMore) btnCommLoadMore.disabled = true;
+    } else {
+      if (btnCommRefresh) btnCommRefresh.disabled = true;
+      communitySearchHint = '';
+      communityTotalCount = 0;
+      communityHasMore = false;
+      syncCommunityMetaBar();
+      renderCommunitySkeletons(6);
+    }
 
     const res = await apiRequest('/route', 'POST', {
       action: 'community_catalog',
@@ -1333,11 +1562,35 @@
       map_id: mapId,
       query,
       lang,
+      offset,
+      limit: 60,
       refresh: Boolean(forceRefresh)
     });
-    if (btnCommRefresh) btnCommRefresh.disabled = false;
+    if (append) {
+      communityLoadingMore = false;
+      if (btnCommLoadMore) btnCommLoadMore.disabled = false;
+    } else if (btnCommRefresh) {
+      btnCommRefresh.disabled = false;
+    }
     if (res && res.ok && res.data) {
-      communityPacks = Array.isArray(res.data.packs) ? res.data.packs : [];
+      const incoming = Array.isArray(res.data.packs) ? res.data.packs : [];
+      if (append) {
+        const seen = new Set(communityPacks.map((p) => `${p.source}:${p.pack_id}:${p.map_id}`));
+        for (const p of incoming) {
+          const key = `${p.source}:${p.pack_id}:${p.map_id}`;
+          if (!seen.has(key)) {
+            seen.add(key);
+            communityPacks.push(p);
+          }
+        }
+      } else {
+        communityPacks = incoming;
+      }
+      communityTotalCount = Number.isFinite(Number(res.data.total_count))
+        ? Number(res.data.total_count)
+        : communityPacks.length;
+      communityHasMore = Boolean(res.data.has_more);
+      communitySearchHint = String(res.data.search_hint || '');
       if (res.data.hoyolab_error || res.data.repo_error) {
         const msg = [res.data.hoyolab_error, res.data.repo_error]
           .filter(Boolean)
@@ -1347,11 +1600,20 @@
       } else {
         showBanner('');
       }
-    } else {
+    } else if (!append) {
       communityPacks = [];
+      communityTotalCount = 0;
+      communityHasMore = false;
+      communitySearchHint = '';
       showBanner(formatApiError(res && res.error), 'err');
+    } else {
+      showToast(formatApiError(res && res.error), 'err');
     }
     renderCommunityCatalog();
+  }
+
+  if (btnCommLoadMore) {
+    btnCommLoadMore.addEventListener('click', () => loadCommunityCatalog(false, { append: true }));
   }
 
   if (commCategory) {
@@ -1410,7 +1672,7 @@
     syncLangTogglePill();
     syncQuickChips();
     await Promise.all([refreshStatus(), loadSavedLibrary()]);
-    if (savedRoutes.length === 0) {
+    if (engineOnline && savedRoutes.length === 0) {
       activateTab('community');
     }
   }

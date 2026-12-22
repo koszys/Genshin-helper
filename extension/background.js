@@ -503,6 +503,7 @@ let pollInFlight = false;
 let pollTimer = null;
 let pollAbortController = null;
 let pollGeneration = 0;
+let consecutivePollErrors = 0;
 let cachedI18nBundles = null;
 let firefoxAuthToken = null;
 let firefoxTokenInflight = null;
@@ -577,6 +578,9 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+let lastBadgeKey = '';
+let badgeTextColorApplied = false;
+
 function updateBadge(isConnected, isEngineActive = engineActive) {
   try {
     let text = 'OFF';
@@ -590,10 +594,14 @@ function updateBadge(isConnected, isEngineActive = engineActive) {
         color = '#d97706';
       }
     }
+    const nextKey = `${text}|${color}`;
+    if (nextKey === lastBadgeKey) return;
+    lastBadgeKey = nextKey;
     chrome.action.setBadgeText({ text });
     chrome.action.setBadgeBackgroundColor({ color });
-    if (typeof chrome.action.setBadgeTextColor === 'function') {
+    if (!badgeTextColorApplied && typeof chrome.action.setBadgeTextColor === 'function') {
       chrome.action.setBadgeTextColor({ color: '#ffffff' });
+      badgeTextColorApplied = true;
     }
   } catch (e) {}
 }
@@ -684,7 +692,7 @@ function setEngineActiveState(nextActive) {
   const normalized = Boolean(nextActive);
   const changed = engineActive !== normalized;
   engineActive = normalized;
-  if (lastStatus && typeof lastStatus === 'object') {
+  if (lastStatus && typeof lastStatus === 'object' && lastStatus.engine_active !== engineActive) {
     lastStatus = { ...lastStatus, engine_active: engineActive };
   }
   updateBadge(connected, engineActive);
@@ -830,6 +838,7 @@ function syncStatusCacheFromEvent(data) {
   }
 }
 
+const POST_UPDATE_RECONNECT_TIMEOUT_MS = 65000;
 let autoReloadScheduledForVersion = '';
 
 function stopPostUpdateReconnectWatch() {
@@ -840,12 +849,56 @@ function stopPostUpdateReconnectWatch() {
   postUpdateReconnectUntil = 0;
 }
 
+function markPostUpdateInstallTimedOut() {
+  stopPostUpdateReconnectWatch();
+  if (!connected && lastUpdateState && lastUpdateState.phase === 'installing') {
+    lastUpdateState = {
+      ...lastUpdateState,
+      phase: 'install_timeout',
+      error: null
+    };
+    if (lastStatus && lastStatus.app_update && typeof lastStatus.app_update === 'object') {
+      lastStatus = {
+        ...lastStatus,
+        app_update: {
+          ...lastStatus.app_update,
+          phase: 'install_timeout'
+        }
+      };
+    }
+  }
+}
+
+function reconcileUpdateStateFromStatus(data) {
+  if (!lastUpdateState || (lastUpdateState.phase !== 'installing' && lastUpdateState.phase !== 'install_timeout')) {
+    return;
+  }
+  stopPostUpdateReconnectWatch();
+  const appUpd = data && data.app_update && typeof data.app_update === 'object' ? data.app_update : null;
+  if (appUpd && typeof appUpd.phase === 'string' && appUpd.phase !== 'installing') {
+    lastUpdateState = {
+      ...lastUpdateState,
+      ...appUpd,
+      current_version: (typeof data.version === 'string' && data.version) ? data.version : lastUpdateState.current_version,
+      error: null
+    };
+  } else {
+    lastUpdateState = null;
+  }
+}
+
 function startPostUpdateReconnectWatch() {
-  postUpdateReconnectUntil = Date.now() + 65000;
+  if (!postUpdateReconnectTimer || postUpdateReconnectUntil <= 0) {
+    postUpdateReconnectUntil = Date.now() + POST_UPDATE_RECONNECT_TIMEOUT_MS;
+  }
   if (postUpdateReconnectTimer) return;
   postUpdateReconnectTimer = setInterval(() => {
     if (Date.now() > postUpdateReconnectUntil) {
-      stopPostUpdateReconnectWatch();
+      if (!connected) {
+        markPostUpdateInstallTimedOut();
+      } else {
+        stopPostUpdateReconnectWatch();
+      }
       return;
     }
     refreshStatusQuietly().then((res) => {
@@ -967,6 +1020,7 @@ function syncStatusCacheFromApi(path, ok, data) {
       }
     }
     lastStatus = normalized;
+    reconcileUpdateStateFromStatus(normalized);
     if (typeof data.version === 'string' && data.version) {
       maybeAutoReloadForAppUpgrade(data.version);
     }
@@ -1038,7 +1092,7 @@ function syncStatusCacheFromApi(path, ok, data) {
     lastStatus = next;
   } else if (path.startsWith('/set_hotkey') && data.results && typeof data.results === 'object') {
     const next = { ...(lastStatus || {}) };
-    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'radar_toggle', 'route_prev', 'route_next']) {
+    for (const act of ['debug', 'switch', 'nav_mark', 'nav_undo', 'nav_guide', 'nav_guide_next', 'nav_next', 'nav_layout', 'nav_toggle', 'nav_unlock', 'nav_detour', 'nav_floor', 'radar_toggle', 'route_prev', 'route_next', 'route_stop']) {
       const r = data.results[act];
       if (r && r.ok) {
         if (r.hotkey) next[`hotkey_${act}`] = r.hotkey;
@@ -1303,6 +1357,7 @@ function stopPolling() {
     pollAbortController = null;
   }
   pollInFlight = false;
+  consecutivePollErrors = 0;
 }
 
 function scheduleNextPoll(gen, delayMs) {
@@ -1375,6 +1430,43 @@ async function focusBestMapTab(targetProvider = null) {
   }
 }
 
+function dispatchPollEvent(data) {
+  if (!data || typeof data !== 'object') return false;
+  if (data.type === 'SHUTDOWN') {
+    engineActive = false;
+    setConnectionState(false);
+    lastEventSeq = -1;
+    return true;
+  }
+  consecutivePollErrors = 0;
+  if (typeof data.engine_active === 'boolean') {
+    engineActive = data.engine_active;
+  }
+  if (data.type && data.type !== 'HEARTBEAT') {
+    syncStatusCacheFromEvent(data);
+    setConnectionState(true);
+    if (data.type === 'FOCUS_MAP_TAB') {
+      focusBestMapTab(data.target_provider || null);
+    }
+    if (data.type === 'DIAGNOSTIC_CAPTURED' && data.folder_name) {
+      attachHoYoLABViewportToBundle(data.folder_name);
+    }
+    if (data.type === 'UNINSTALL_EXTENSION') {
+      try {
+        if (typeof chrome !== 'undefined' && chrome.management && typeof chrome.management.uninstallSelf === 'function') {
+          chrome.management.uninstallSelf({ showConfirmDialog: true }, () => {
+            void (chrome.runtime && chrome.runtime.lastError);
+          });
+        }
+      } catch (e) {}
+    }
+    broadcastToTabs({ kind: 'SERVER_EVENT', data });
+  } else {
+    setConnectionState(true);
+  }
+  return false;
+}
+
 async function pollLoop(gen) {
   if (gen !== pollGeneration || ports.size === 0 || pollInFlight) return;
   pollInFlight = true;
@@ -1383,7 +1475,7 @@ async function pollLoop(gen) {
   pollAbortController = controller;
   const timeoutId = setTimeout(() => controller.abort(), 20000);
 
-  let nextDelay = 20;
+  let nextDelay = 0;
   try {
     if (IS_FIREFOX_EXT) {
       await ensureFirefoxAuthToken(false);
@@ -1398,11 +1490,11 @@ async function pollLoop(gen) {
       }
       return opts;
     };
-    let res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+    let res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}&batch=1`, buildPollOpts());
     if (IS_FIREFOX_EXT && res.status === 403) {
       const refreshed = await ensureFirefoxAuthToken(true);
       if (refreshed) {
-        res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}`, buildPollOpts());
+        res = await fetch(`${API_BASE}/poll?since=${lastEventSeq}&batch=1`, buildPollOpts());
       }
     }
     if (gen !== pollGeneration) return;
@@ -1419,49 +1511,36 @@ async function pollLoop(gen) {
           lastEventSeq = data._seq;
         }
       } else {
-        lastEventSeq = data._seq;
+        lastEventSeq = data._seq > lastEventSeq ? data._seq : lastEventSeq;
       }
     }
 
-    if (data && data.type === 'SHUTDOWN') {
-      engineActive = false;
-      setConnectionState(false);
-      lastEventSeq = -1;
-      nextDelay = 1000;
+    let gotShutdown = false;
+    if (data && data.type === 'BATCH' && Array.isArray(data.events)) {
+      for (let i = 0; i < data.events.length; i++) {
+        const ev = data.events[i];
+        if (ev && typeof ev._seq === 'number' && ev._seq > lastEventSeq) {
+          lastEventSeq = ev._seq;
+        }
+        if (dispatchPollEvent(ev)) {
+          gotShutdown = true;
+          break;
+        }
+      }
     } else {
-      if (data && typeof data.engine_active === 'boolean') {
-        engineActive = data.engine_active;
-      }
-      if (data && data.type && data.type !== 'HEARTBEAT') {
-        syncStatusCacheFromEvent(data);
-        setConnectionState(true);
-        if (data.type === 'FOCUS_MAP_TAB') {
-          focusBestMapTab(data.target_provider || null);
-        }
-        if (data.type === 'DIAGNOSTIC_CAPTURED' && data.folder_name) {
-          attachHoYoLABViewportToBundle(data.folder_name);
-        }
-        if (data.type === 'UNINSTALL_EXTENSION') {
-          try {
-            if (typeof chrome !== 'undefined' && chrome.management && typeof chrome.management.uninstallSelf === 'function') {
-              chrome.management.uninstallSelf({ showConfirmDialog: true }, () => {
-                void (chrome.runtime && chrome.runtime.lastError);
-              });
-            }
-          } catch (e) {}
-        }
-        broadcastToTabs({ kind: 'SERVER_EVENT', data });
-      } else {
-        setConnectionState(true);
-      }
-      if (!wasConnected) {
-        refreshStatusQuietly();
-      }
+      gotShutdown = dispatchPollEvent(data);
+    }
+
+    if (gotShutdown) {
+      nextDelay = 1000;
+    } else if (!wasConnected) {
+      refreshStatusQuietly();
     }
   } catch (err) {
     if (gen !== pollGeneration) return;
     setConnectionState(false);
-    nextDelay = 1000;
+    consecutivePollErrors += 1;
+    nextDelay = consecutivePollErrors <= 3 ? 1000 : (consecutivePollErrors <= 8 ? 2500 : 4000);
   } finally {
     clearTimeout(timeoutId);
     if (pollAbortController === controller) {
@@ -1478,6 +1557,7 @@ async function pollLoop(gen) {
 function ensurePolling() {
   if (ports.size === 0) return;
   if (pollInFlight || pollTimer) return;
+  consecutivePollErrors = 0;
   const gen = ++pollGeneration;
   pollLoop(gen);
 }
@@ -1839,7 +1919,7 @@ function forwardCommandToMapTab(cmdType, payload = {}, broadcastAll = false, opt
 }
 
 function getSanitizedExtensionInfo(extra = {}) {
-  let extVersion = '5.11.0';
+  let extVersion = '5.13.0';
   try {
     const manifest = chrome.runtime && typeof chrome.runtime.getManifest === 'function'
       ? chrome.runtime.getManifest()
@@ -2511,11 +2591,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       }
       const includeCatalog = Boolean(msg.includeCatalog);
       const checkOnly = Boolean(msg.checkOnly);
+      const filterIds = Array.isArray(msg.filterIds)
+        ? msg.filterIds
+            .map((v) => Number(v))
+            .filter((n) => Number.isSafeInteger(n) && n > 0)
+            .slice(0, 200000)
+        : null;
       const results = await EXT.scripting.executeScript({
         target: { tabId: tab.id },
         world: 'MAIN',
-        args: [includeCatalog, checkOnly],
-        func: async (wantCatalog, wantCheckOnly) => {
+        args: [includeCatalog, checkOnly, filterIds],
+        func: async (wantCatalog, wantCheckOnly, rawFilterIds) => {
           const toIntList = (src) => {
             const out = new Set();
             if (!src) return [];
@@ -2677,6 +2763,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           }
 
           const foundSet = new Set(foundIds);
+          const filterSet = Array.isArray(rawFilterIds)
+            ? new Set(rawFilterIds.map((v) => Number(v)).filter((n) => Number.isSafeInteger(n) && n > 0))
+            : null;
           const minLevel =
             Number(
               appCtx &&
@@ -2692,9 +2781,11 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             if (!Number.isInteger(id)) return null;
             const typeStr = String(m.type || '');
             const level = Number(m.level ?? 0) || 0;
-            const include = wantCatalog
-              ? foundSet.has(id) || typeStr === 'o3' || level >= minLevel
-              : foundSet.has(id) || typeStr === 'o3';
+            const include = filterSet
+              ? filterSet.has(id) || typeStr === 'o3'
+              : wantCatalog
+                ? foundSet.has(id) || typeStr === 'o3' || level >= minLevel
+                : foundSet.has(id) || typeStr === 'o3';
             if (!include) return null;
             const lng = Number(m.lng !== undefined ? m.lng : m.position ? m.position.x : NaN);
             const lat = Number(m.lat !== undefined ? m.lat : m.position ? m.position.y : NaN);
@@ -2712,7 +2803,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             return { id, type: typeStr, mid, level, lng, lat, meta };
           };
 
-          if (wantCatalog) {
+          if (wantCatalog && !filterSet) {
             const colId = [];
             const colType = [];
             const colMid = [];
@@ -3459,6 +3550,13 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
 
   if (msg.kind === 'GET_STATE') {
     const buildStatePayload = () => {
+      if (lastUpdateState && lastUpdateState.phase === 'installing' && !connected) {
+        if (postUpdateReconnectUntil > 0 && Date.now() > postUpdateReconnectUntil) {
+          markPostUpdateInstallTimedOut();
+        } else if (!postUpdateReconnectTimer) {
+          startPostUpdateReconnectWatch();
+        }
+      }
       const prov = getConnectedProvidersSummary();
       return {
         connected,

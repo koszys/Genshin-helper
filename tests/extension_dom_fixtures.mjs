@@ -428,6 +428,12 @@ async function main() {
     };
 
     const extVersion = JSON.parse(readFileSync(join(ROOT, 'extension', 'manifest.json'), 'utf8')).version;
+    const hubLocales = {
+      vi: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'vi.json'), 'utf8')),
+      en: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'en.json'), 'utf8')),
+      ja: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ja.json'), 'utf8')),
+      ru: JSON.parse(readFileSync(join(ROOT, 'extension', 'locales', 'ru.json'), 'utf8'))
+    };
     const routeHubTabTarget = await http('/json/new?about:blank', 'PUT');
     const hubPage = new Cdp(routeHubTabTarget.webSocketDebuggerUrl);
     sessions.push(hubPage);
@@ -439,6 +445,7 @@ async function main() {
         window.__ghMockErrors = [];
         window.__ghRouteCalls = [];
         window.__ghBgRouteCmds = [];
+        window.__ghHubLocales = ${JSON.stringify(hubLocales)};
         window.addEventListener('error', (e) => window.__ghMockErrors.push(e.message || 'error'));
         window.addEventListener('unhandledrejection', (e) => window.__ghMockErrors.push(String(e.reason || 'rejection')));
         const store = { gh_lang: 'en', gh_ui_lang: 'en' };
@@ -490,9 +497,16 @@ async function main() {
                   }
                   if (act === 'community_catalog') {
                     if (msg.body && msg.body.category === 'hoyolab') {
-                      return reply({ ok: true, status: 200, data: { packs: [{ pack_id: 'hl_1|sid1', source: 'hoyolab', category: 'hoyolab', title: 'HoYoLAB Sample', subtitle: 'Sample', author: 'HoYoLAB Official', map_id: 2, section_hint: 5, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?utm_source=hoyolab&lang=zh-cn#/map/2?share_id=abc&lang=zh-cn', has_branches: false, cached: false }] } });
+                      return reply({ ok: true, status: 200, data: { total_count: 1, has_more: false, packs: [{ pack_id: 'hl_1|sid1', source: 'hoyolab', category: 'hoyolab', title: 'HoYoLAB Sample', subtitle: 'Sample', author: 'HoYoLAB Official', map_id: 2, section_hint: 5, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html?utm_source=hoyolab&lang=zh-cn#/map/2?share_id=abc&lang=zh-cn', has_branches: false, cached: false }] } });
                     }
-                    return reply({ ok: true, status: 200, data: { packs: [{ pack_id: 'bgi_mora_elite400', source: 'bettergi', category: 'mora', title: 'Mora / Elite 400 Farming Pack', subtitle: 'Test pack', author: 'BetterGI Community', map_id: 2, section_hint: 4, web_url: 'https://github.com/babalae/bettergi-scripts-list/', has_branches: true, cached: false }] } });
+                    if (msg.body && msg.body.category === 'oculi') {
+                      const off = Number(msg.body.offset || 0);
+                      if (off > 0) {
+                        return reply({ ok: true, status: 200, data: { total_count: 2, has_more: false, packs: [{ pack_id: 'oculi_geoculus', source: 'hoyolab_oculi', category: 'oculi', title: 'Geoculus', subtitle: 'Test oculi 2', author: 'HoYoLAB Pins · TSP', map_id: 2, section_hint: 131, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2', has_branches: true, cached: false }] } });
+                      }
+                      return reply({ ok: true, status: 200, data: { total_count: 2, has_more: true, search_hint: 'Furina → Lakelight Lily · Whopperflower', packs: [{ pack_id: 'oculi_anemoculus', source: 'hoyolab_oculi', category: 'oculi', title: 'Anemoculus', subtitle: 'Test oculi', author: 'HoYoLAB Pins · TSP', map_id: 2, section_hint: 66, web_url: 'https://act.hoyolab.com/ys/app/interactive-map/index.html#/map/2', has_branches: true, cached: false }] } });
+                    }
+                    return reply({ ok: true, status: 200, data: { total_count: 1, has_more: false, packs: [{ pack_id: 'bgi_mora_elite400', source: 'bettergi', category: 'mora', title: 'Mora / Elite 400 Farming Pack', subtitle: 'Test pack', author: 'BetterGI Community', map_id: 2, section_hint: 4, web_url: 'https://github.com/babalae/bettergi-scripts-list/', has_branches: true, cached: false }] } });
                   }
                   if (act === 'community_preview') {
                     return reply({ ok: true, status: 200, data: { pack_id: 'bgi_mora_elite400', source: 'bettergi', title: 'Mora / Elite 400', map_id: 2, web_url: 'https://github.com/babalae/bettergi-scripts-list/', total_segments: 2, default_selected_count: 1, branches: [{ branch_id: '0_legend', label: '0 - Legend', default_selected: true, segment_count: 1, segments: [{ rel_path: '0-legend/a.json', label: 'A', spot_count_hint: 12, is_recovery: false, default_selected: true }] }, { branch_id: '3_low', label: '3 - Low', default_selected: false, segment_count: 1, segments: [{ rel_path: '3-low/b.json', label: 'B', spot_count_hint: 6, is_recovery: false, default_selected: false }] }] } });
@@ -501,8 +515,25 @@ async function main() {
                     return reply({ ok: true, status: 200, data: { job_id: msg.body.job_id || 'job', title: 'Mora / Elite 400', done: 1, total: 1, phase: 'done', finished: true } });
                   }
                   if (act === 'community_download') {
-                    return reply({ ok: true, status: 200, data: { downloaded: true, document: { format_version: 1, title: msg.body.title || 'Mora Custom', map_id: 2, source: { provider: 'bettergi' }, sections: [{ id: 's1', name: 'S1', stops: [] }] }, route: { active: true }, saved_filename: 'mora.ghroute.json' } });
+                    const isOculi = msg.body && msg.body.source === 'hoyolab_oculi';
+                    const excl = isOculi && Array.isArray(msg.body.exclude_pin_ids) ? msg.body.exclude_pin_ids.length : 0;
+                    return reply({ ok: true, status: 200, data: { downloaded: true, total_pins_before_exclude: isOculi ? 66 : 0, excluded_pin_count: excl, document: { format_version: 1, title: msg.body.title || 'Mora Custom', map_id: 2, source: { provider: isOculi ? 'hoyolab' : 'bettergi' }, sections: [{ id: 's1', name: 'S1', stops: [] }] }, route: { active: true }, saved_filename: 'mora.ghroute.json' } });
                   }
+                }
+                if (msg.path === '/minimap_preview') {
+                  return reply({
+                    ok: true,
+                    status: 200,
+                    data: {
+                      ok: true,
+                      available: true,
+                      png_base64: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+                      hud_mode: 'desktop',
+                      game_res: '1920x1080',
+                      hdr: false,
+                      state: 'TRACKING'
+                    }
+                  });
                 }
                 return reply({ ok: true, status: 200, data: { ok: true } });
               }
@@ -515,6 +546,10 @@ async function main() {
                   cache_age_secs: 45,
                   game_running: true
                 });
+              }
+              if (msg && msg.kind === 'HOYOLAB_GET_MARKED') {
+                window.__ghBgRouteCmds.push(msg);
+                return reply({ ok: true, loggedIn: true, markedByMap: { '2': [111, 222] } });
               }
               if (msg && msg.kind && msg.kind.startsWith('GH_CMD_')) {
                 window.__ghBgRouteCmds.push(msg);
@@ -539,6 +574,10 @@ async function main() {
       await sleep(250);
       const res = await hubPage.eval(`(async () => {
         const sleepMs = (ms) => new Promise((r) => setTimeout(r, ms));
+        if (window.GHI18n && window.__ghHubLocales) {
+          window.GHI18n.setBundles(window.__ghHubLocales);
+          await window.GHI18n.setLang('en');
+        }
         const cardsBefore = document.querySelectorAll('#lib-list .route-item-card').length;
         const callsBeforeExp = window.__ghRouteCalls.length;
         const libExpBtn = document.querySelector('#lib-list .route-item-actions .btn-secondary');
@@ -604,6 +643,24 @@ async function main() {
         const hlLink = document.querySelector('#comm-list .source-ext-link');
         const hlHref = hlLink ? (hlLink.getAttribute('href') || hlLink.href || '') : '';
 
+        const oculiChip = document.querySelector('#comm-quick-chips .quick-chip[data-quick-cat="oculi"]');
+        if (oculiChip) oculiChip.click();
+        await sleepMs(150);
+        const oculiSkipVisible = !document.getElementById('comm-oculi-skip-wrap').hidden;
+        const countSummaryText = (document.getElementById('comm-count-summary') || {}).textContent || '';
+        const searchHintVisible = !document.getElementById('comm-search-hint').hidden;
+        const loadMoreBtn = document.getElementById('btn-comm-load-more');
+        const loadMoreVisible = !document.getElementById('comm-load-more-wrap').hidden;
+        if (loadMoreBtn && loadMoreVisible) loadMoreBtn.click();
+        await sleepMs(150);
+        const cardsAfterLoadMore = document.querySelectorAll('#comm-list .route-item-card').length;
+        const loadMoreCall = window.__ghRouteCalls.filter((c) => c.body && c.body.action === 'community_catalog').pop();
+        const oculiDlBtn = document.querySelector('#comm-list .route-item-actions .btn-primary');
+        if (oculiDlBtn) oculiDlBtn.click();
+        await sleepMs(180);
+        const oculiDlCall = window.__ghRouteCalls.filter((c) => c.body && c.body.action === 'community_download').pop();
+        const gotMarkedCall = window.__ghBgRouteCmds.some((m) => m && m.kind === 'HOYOLAB_GET_MARKED');
+
         return {
           errors: window.__ghMockErrors,
           cardsBefore,
@@ -628,7 +685,15 @@ async function main() {
           autoPassEnabledSent: autoPassCall && autoPassCall.body ? autoPassCall.body.enabled : null,
           detourInit,
           detourEnabledSent: detourCall && detourCall.body ? detourCall.body.enabled : null,
-          hlHref
+          hlHref,
+          oculiSkipVisible,
+          countSummaryText,
+          searchHintVisible,
+          loadMoreVisible,
+          cardsAfterLoadMore,
+          loadMoreOffset: loadMoreCall && loadMoreCall.body ? loadMoreCall.body.offset : null,
+          oculiExcludePinIds: oculiDlCall && oculiDlCall.body ? oculiDlCall.body.exclude_pin_ids : null,
+          gotMarkedCall
         };
       })()`);
       if (res.errors.length > 0) throw new Error('Uncaught routes.html errors: ' + res.errors.join('; '));
@@ -639,8 +704,17 @@ async function main() {
       if (!res.impVis || !res.bldVis || !res.commVis) throw new Error('Hub tab panels failed to switch');
       if (res.commCards !== 1) throw new Error(`Expected 1 community pack card, got ${res.commCards}`);
       if (res.initialMapId !== 0) throw new Error(`Expected default All Maps map_id=0, got ${res.initialMapId}`);
-      if (res.chipCount !== 6 || res.chipCategory !== 'mora') {
-        throw new Error(`Expected 6 quick chips and mora filter, got chipCount=${res.chipCount} chipCategory=${res.chipCategory}`);
+      if (res.chipCount !== 9 || res.chipCategory !== 'mora') {
+        throw new Error(`Expected 9 quick chips and mora filter, got chipCount=${res.chipCount} chipCategory=${res.chipCategory}`);
+      }
+      if (!res.oculiSkipVisible || !res.searchHintVisible || !res.countSummaryText.includes('1/2')) {
+        throw new Error(`Oculi meta bar check failed: skip=${res.oculiSkipVisible} hint=${res.searchHintVisible} summary=${res.countSummaryText}`);
+      }
+      if (!res.loadMoreVisible || res.cardsAfterLoadMore !== 2 || res.loadMoreOffset !== 1) {
+        throw new Error(`Load More pagination failed: visible=${res.loadMoreVisible} cards=${res.cardsAfterLoadMore} offset=${res.loadMoreOffset}`);
+      }
+      if (!res.gotMarkedCall || !Array.isArray(res.oculiExcludePinIds) || res.oculiExcludePinIds.length !== 2) {
+        throw new Error(`Oculi skip-marked download failed: gotMarked=${res.gotMarkedCall} exclude=${JSON.stringify(res.oculiExcludePinIds)}`);
       }
       if (!res.modalVisible || res.branchGroups !== 2 || !res.modalClosedAfter) {
         throw new Error(`Preview modal check failed: visible=${res.modalVisible} branches=${res.branchGroups} closed=${res.modalClosedAfter}`);
@@ -699,6 +773,8 @@ async function main() {
           const kbRect = kbBox ? kbBox.getBoundingClientRect() : null;
           const kbStopBox = document.getElementById('rec-box-route_stop');
           const kbStopRect = kbStopBox ? kbStopBox.getBoundingClientRect() : null;
+          const kbFloorBox = document.getElementById('rec-box-nav_floor');
+          const kbFloorRect = kbFloorBox ? kbFloorBox.getBoundingClientRect() : null;
           const kbScrollH = document.documentElement.scrollHeight;
 
           document.getElementById('hk-mode-gp').click();
@@ -707,15 +783,44 @@ async function main() {
           const gpRect = gpBox ? gpBox.getBoundingClientRect() : null;
           const gpStopBox = document.getElementById('gp-box-route_stop');
           const gpStopRect = gpStopBox ? gpStopBox.getBoundingClientRect() : null;
+          const gpFloorBox = document.getElementById('gp-box-nav_floor');
+          const gpFloorRect = gpFloorBox ? gpFloorBox.getBoundingClientRect() : null;
           const gpScrollH = document.documentElement.scrollHeight;
+
+          const diagToggle = document.getElementById('btn-diag-toggle');
+          const diagClose = document.getElementById('btn-diag-close');
+          const diagDrawer = document.getElementById('diag-drawer');
+          const diagPreview = document.getElementById('diag-mm-preview');
+          if (diagToggle) diagToggle.click();
+          await new Promise((r) => setTimeout(r, 60));
+          const drawerRect = diagDrawer && !diagDrawer.hidden ? diagDrawer.getBoundingClientRect() : null;
+          const previewRect = diagPreview ? diagPreview.getBoundingClientRect() : null;
+          const diagScrollH = document.documentElement.scrollHeight;
+          const diagScrollW = document.documentElement.scrollWidth;
+          if (diagClose) diagClose.click();
+          await new Promise((r) => setTimeout(r, 20));
 
           perLang[lang] = {
             hasKbDetour: Boolean(kbBox && kbRect && kbRect.width > 0 && kbRect.height > 0),
             hasKbRouteStop: Boolean(kbStopBox && kbStopRect && kbStopRect.width > 0 && kbStopRect.height > 0),
+            hasKbNavFloor: Boolean(kbFloorBox && kbFloorRect && kbFloorRect.width > 0 && kbFloorRect.height > 0),
             kbScrollH,
             hasGpDetour: Boolean(gpBox && gpRect && gpRect.width > 0 && gpRect.height > 0),
             hasGpRouteStop: Boolean(gpStopBox && gpStopRect && gpStopRect.width > 0 && gpStopRect.height > 0),
+            hasGpNavFloor: Boolean(gpFloorBox && gpFloorRect && gpFloorRect.width > 0 && gpFloorRect.height > 0),
             gpScrollH,
+            hasDiagPreview: Boolean(previewRect && previewRect.width > 0 && previewRect.height > 0),
+            diagFitsViewport: Boolean(
+              drawerRect
+              && drawerRect.width > 0
+              && drawerRect.height > 0
+              && drawerRect.top >= 0
+              && drawerRect.bottom <= 580
+              && drawerRect.left >= 0
+              && drawerRect.right <= 520
+            ),
+            diagScrollH,
+            diagScrollW,
           };
         }
         return { perLang, errors: window.__ghMockErrors };
@@ -723,11 +828,14 @@ async function main() {
       if (res.errors.length > 0) throw new Error('Uncaught popup hotkeys errors: ' + res.errors.join('; '));
       for (const lang of ['vi', 'en', 'ja', 'ru']) {
         const cur = res.perLang[lang];
-        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop) {
-          throw new Error(`Missing nav_detour or route_stop control in popup [${lang}]: ` + JSON.stringify(cur));
+        if (!cur || !cur.hasKbDetour || !cur.hasGpDetour || !cur.hasKbRouteStop || !cur.hasGpRouteStop || !cur.hasKbNavFloor || !cur.hasGpNavFloor) {
+          throw new Error(`Missing nav_detour, route_stop, or nav_floor control in popup [${lang}]: ` + JSON.stringify(cur));
         }
         if (cur.kbScrollH > 580 || cur.gpScrollH > 580) {
           throw new Error(`Popup Tab 3 overflowed 580px in [${lang}]: kb=${cur.kbScrollH} gp=${cur.gpScrollH}`);
+        }
+        if (!cur.hasDiagPreview || !cur.diagFitsViewport || cur.diagScrollH > 580 || cur.diagScrollW > 520) {
+          throw new Error(`Diagnostics drawer or #diag-mm-preview failed 520x580 fit in [${lang}]: ` + JSON.stringify(cur));
         }
       }
     });
@@ -807,6 +915,9 @@ async function main() {
         const clearTspRouteFromMap = () => { overlayCalls.push('clear'); };
         const renderTspRouteOnMap = (p) => { overlayCalls.push(p); };
         const scheduleFilterPinRefresh = (ui, fc) => { reqCalls.push({ path: '_scheduleFilterPinRefresh', ui, fc }); };
+        const activeFocusKeys = new Set();
+        const renderFocusStars = () => {};
+        const _pinMatchesFocusSet = (p, fset) => !fset || fset.size === 0 || (Number(p.label_id) > 0 && fset.has('id:' + String(p.label_id)));
 
         ${extractedPageMain}
 
@@ -1390,6 +1501,133 @@ async function main() {
         }
       } finally {
         await new Promise((r) => srv.close(r));
+      }
+    });
+
+    await runExtraCheck('hoyolab_in_panel_focus_stars', async () => {
+      const pmSrc = readFileSync(PAGE_MAIN_PATH, 'utf8');
+      const helperNames = [
+        '_focusStorageKey',
+        '_ensureFocusKeysLoaded',
+        '_persistFocusKeys',
+        '_getVisibleFocusCategories',
+        '_clearInjectedFocusStars',
+        '_pushFocusNearbyUpdate',
+        '_toggleFocusKey',
+        '_clearAllFocusKeys',
+        '_syncFocusClearBadge',
+        '_attachFocusPanelObserver',
+        '_mountFocusStarButton',
+        'renderFocusStars',
+      ];
+      const extracted = helperNames.map((n) => extractFunctionSource(pmSrc, n)).join('\n');
+      const lp = hubPage.waitForEvent('Page.loadEventFired', 15000);
+      await hubPage.send('Page.navigate', { url: 'about:blank' });
+      await lp;
+      await sleep(50);
+      const res = await hubPage.eval(`(() => {
+        document.body.innerHTML = \`
+          <div class="filter-panel">
+            <div class="filter-item filter-item--selected" title="Common Chest" data-id="17">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/chest_common.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Common Chest</div>
+            </div>
+            <div class="filter-item filter-item--selected" title="Exquisite Chest" data-id="44">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/chest_exq.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Exquisite Chest</div>
+            </div>
+            <div class="filter-item" title="Sweet Flower" data-id="99">
+              <div class="filter-item__img"><img class="filter-item__img-pic" src="https://act-webstatic.hoyoverse.com/flower.png?w=85" alt="" /></div>
+              <div class="filter-item__text">Sweet Flower</div>
+            </div>
+            <div class="filter-panel__cart">
+              <div class="cart__item"><img class="cart__item-pic" src="https://act-webstatic.hoyoverse.com/chest_common.png" alt="" /></div>
+              <div class="cart__item"><img class="cart__item-pic" src="https://act-webstatic.hoyoverse.com/chest_exq.png" alt="" /></div>
+            </div>
+          </div>
+          <div id="gh-manual-loc-dock"><button id="gh-manual-loc-btn" type="button">Set</button></div>
+        \`;
+        let parentClicks = 0;
+        let nearbyPushes = 0;
+        document.querySelectorAll('.filter-item, .cart__item').forEach((el) => {
+          el.addEventListener('click', () => { parentClicks += 1; });
+        });
+        const mockSelected = [
+          { id: 17, name: 'Common Chest', icon: 'https://act-webstatic.hoyoverse.com/chest_common.png', layerVisible: true },
+          { id: 44, name: 'Exquisite Chest', icon: 'https://act-webstatic.hoyoverse.com/chest_exq.png', layerVisible: true },
+          { id: 99, name: 'Sweet Flower', icon: 'https://act-webstatic.hoyoverse.com/flower.png', layerVisible: false },
+        ];
+        let activeFocusKeys = new Set();
+        let loadedFocusMapId = null;
+        let isSyncingFocusStars = false;
+        let focusPanelObserver = null;
+        let focusPanelObservedEl = null;
+        let focusPanelObserverTimer = null;
+        const activeWebRoute = null;
+        const playerLastState = { lat: 100, lng: 100 };
+        const getCurrentWebMapId = () => 2;
+        const findMapContext = () => ({});
+        const _isHoyolabRouteDetailActive = () => false;
+        const resolveFilterPanelVm = () => ({ selectedMarkerTypes: mockSelected.slice(0, 2) });
+        const _getFilterPanelFlatConfig = () => mockSelected;
+        const _collectSelectedMarkerIds = () => new Set(['17', '44']);
+        const _isFilterEntryVisible = (e) => Boolean(e && e.layerVisible);
+        const _labelNameFor = (id) => (mockSelected.find((x) => String(x.id) === String(id)) || {}).name || '';
+        const _labelIconFor = (id) => (mockSelected.find((x) => String(x.id) === String(id)) || {}).icon || '';
+        const injectThemeStyles = () => {};
+        const tr = (k, p) => (p && p.count !== undefined ? k + ':' + p.count : k);
+        const pushNearbyPinsToServer = () => { nearbyPushes += 1; };
+
+        ${extracted}
+
+        renderFocusStars({}, 2);
+        const hasFocusBar = Boolean(document.getElementById('gh-focus-bar'));
+        const panelStars = document.querySelectorAll('.filter-item .gh-filter-star-btn').length;
+        const unselectedStars = document.querySelectorAll('.filter-item:not(.filter-item--selected) .gh-filter-star-btn').length;
+        const railStars = document.querySelectorAll('.cart__item .gh-filter-star-btn--rail').length;
+        const firstStar = document.querySelector('.filter-item--selected .gh-filter-star-btn');
+        if (firstStar) firstStar.click();
+        const clearBtn = document.getElementById('gh-focus-clear-btn');
+        const activeAfterClick = firstStar ? firstStar.classList.contains('is-active') : false;
+        const starTextAfterClick = firstStar ? firstStar.textContent : '';
+        const clearDisplayAfterClick = clearBtn ? clearBtn.style.display : '';
+        const clearTextAfterClick = clearBtn ? clearBtn.textContent : '';
+        const pushesAfterClick = nearbyPushes;
+        const parentClicksAfterStar = parentClicks;
+        if (clearBtn) clearBtn.click();
+        const clearDisplayAfterReset = clearBtn ? clearBtn.style.display : '';
+        const activeCountAfterReset = activeFocusKeys.size;
+        if (focusPanelObserver) focusPanelObserver.disconnect();
+        return {
+          hasFocusBar,
+          panelStars,
+          unselectedStars,
+          railStars,
+          activeAfterClick,
+          starTextAfterClick,
+          clearDisplayAfterClick,
+          clearTextAfterClick,
+          pushesAfterClick,
+          parentClicksAfterStar,
+          clearDisplayAfterReset,
+          activeCountAfterReset,
+        };
+      })()`);
+      if (
+        res.hasFocusBar ||
+        res.panelStars !== 2 ||
+        res.unselectedStars !== 0 ||
+        res.railStars !== 2 ||
+        !res.activeAfterClick ||
+        res.starTextAfterClick !== '★' ||
+        res.clearDisplayAfterClick !== 'inline-flex' ||
+        res.clearTextAfterClick !== '★ 1 ×' ||
+        res.pushesAfterClick !== 1 ||
+        res.parentClicksAfterStar !== 0 ||
+        res.clearDisplayAfterReset !== 'none' ||
+        res.activeCountAfterReset !== 0
+      ) {
+        throw new Error('HoYoLAB in-panel focus stars failed: ' + JSON.stringify(res));
       }
     });
   } finally {

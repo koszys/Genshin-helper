@@ -36,6 +36,10 @@
   const panelKongying = $('panel-kongying');
   const btnReadHoyolab = $('btn-read-hoyolab');
   const btnReadAppsample = $('btn-read-appsample');
+  const btnJumpTravelGuide = $('btn-jump-travel-guide');
+  const inputTravelGuideFiles = $('input-travel-guide-files');
+  const btnCopyTgPath = $('btn-copy-tg-path');
+  const tgLevelDbPathEl = $('tg-leveldb-path');
   const inputAppsampleFile = $('input-appsample-file');
   const btnReadKongying = $('btn-read-kongying');
   const inputKongyingFile = $('input-kongying-file');
@@ -83,6 +87,75 @@
   let enabledMaps = new Set();
   let syncRunning = false;
   let cancelRequested = false;
+  let pendingTravelGuideFiles = null;
+  let startSyncConfirmTimer = null;
+  let undoConfirmStates = new WeakMap();
+
+  function disarmStartSyncConfirm() {
+    if (startSyncConfirmTimer) {
+      clearTimeout(startSyncConfirmTimer);
+      startSyncConfirmTimer = null;
+    }
+    if (btnStartSync) {
+      delete btnStartSync.dataset.confirmArmed;
+      btnStartSync.classList.remove('is-confirm-armed');
+    }
+  }
+
+  function armInlineActionConfirm(btn, getIdleLabel, getConfirmLabel, onConfirm, timeoutMs = 4000) {
+    if (!btn) return;
+    let st = undoConfirmStates.get(btn);
+    if (!st) {
+      st = { timer: null };
+      undoConfirmStates.set(btn, st);
+    }
+    if (btn.dataset.confirmArmed !== '1') {
+      btn.dataset.confirmArmed = '1';
+      btn.classList.add('is-confirm-armed');
+      setBtnLabel(btn, getConfirmLabel());
+      if (st.timer) clearTimeout(st.timer);
+      st.timer = setTimeout(() => {
+        st.timer = null;
+        delete btn.dataset.confirmArmed;
+        btn.classList.remove('is-confirm-armed');
+        setBtnLabel(btn, getIdleLabel());
+      }, timeoutMs);
+      return;
+    }
+    if (st.timer) {
+      clearTimeout(st.timer);
+      st.timer = null;
+    }
+    delete btn.dataset.confirmArmed;
+    btn.classList.remove('is-confirm-armed');
+    setBtnLabel(btn, getIdleLabel());
+    void onConfirm();
+  }
+
+  function showPermissionRetryBanner(files) {
+    pendingTravelGuideFiles = files;
+    setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+    if (
+      !sourceBanner ||
+      typeof document === 'undefined' ||
+      typeof document.createElement !== 'function' ||
+      typeof sourceBanner.appendChild !== 'function'
+    ) {
+      return;
+    }
+    const retryBtn = document.createElement('button');
+    retryBtn.type = 'button';
+    retryBtn.className = 'btn btn-secondary btn-sm banner-action-btn';
+    retryBtn.textContent = t('importer.err.permission_retry_btn');
+    if (typeof retryBtn.addEventListener === 'function') {
+      retryBtn.addEventListener('click', () => {
+        const queued = pendingTravelGuideFiles;
+        pendingTravelGuideFiles = null;
+        if (queued && queued.length > 0) void handleTravelGuideFiles(queued);
+      });
+    }
+    sourceBanner.appendChild(retryBtn);
+  }
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -125,7 +198,11 @@
     const lang = window.GHI18n.getLang();
     btnLangToggle.dataset.lang = lang;
     for (const opt of btnLangToggle.querySelectorAll('.lang-opt')) {
-      opt.classList.toggle('is-active', opt.dataset.langOpt === lang);
+      const act = opt.dataset.langOpt === lang;
+      opt.classList.toggle('is-active', act);
+      if (typeof opt.setAttribute === 'function') {
+        opt.setAttribute('aria-checked', String(act));
+      }
     }
   }
 
@@ -428,6 +505,7 @@
   }
 
   function updateSelectionTotals() {
+    disarmStartSyncConfirm();
     const tgt = (currentPreview && currentPreview.target) || activeTarget;
     const isKyTarget = tgt === 'kongying';
     if (btnDownloadKongying) {
@@ -543,37 +621,10 @@
     updateSelectionTotals();
   }
 
-  async function ensureBrowserInstanceId() {
-    if (browserInstanceId) return browserInstanceId;
-    const res = await sendBg({ kind: 'GET_BROWSER_INSTANCE_ID' });
-    if (res && res.ok && typeof res.browserInstanceId === 'string' && res.browserInstanceId.trim()) {
-      browserInstanceId = res.browserInstanceId.trim();
-    }
-    return browserInstanceId;
-  }
-
-  function isSnapshotAccountMismatch(snap) {
-    const tgt = (snap && snap.target) || 'hoyolab';
-    if (snap && snap.target_account_id) {
-      if (tgt === 'hoyolab' && hoyolabState.loggedIn && hoyolabState.accountId) {
-        return snap.target_account_id !== hoyolabState.accountId;
-      }
-      if (tgt === 'appsample' && appsampleState.loggedIn && appsampleState.accountId) {
-        return snap.target_account_id !== appsampleState.accountId;
-      }
-    }
-    if (snap && snap.browser_instance_id && browserInstanceId) {
-      if (tgt === 'kongying' || !snap.target_account_id) {
-        return snap.browser_instance_id !== browserInstanceId;
-      }
-    }
-    return false;
-  }
-
   async function runPreviewRequest(payload, loadingMsg) {
     if (!engineOnline) {
       setBanner(sourceBanner, t('importer.err.engine_offline'), 'error');
-      return;
+      return false;
     }
     setBanner(sourceBanner, '');
     previewLoadingText.textContent = loadingMsg || t('importer.preview.loading');
@@ -597,7 +648,7 @@
       if (!asRes || !asRes.ok || !asRes.catalogReady || !asRes.markers) {
         showPreviewState('empty');
         setBanner(sourceBanner, t('importer.err.appsample_need_tab_catalog'), 'warn');
-        return;
+        return false;
       }
       appsampleState = {
         tabId: asRes.tabId || null,
@@ -627,18 +678,19 @@
       showPreviewState('empty');
       const errText = (res && res.data && res.data.error) || (res && res.error) || 'Preview failed';
       setBanner(sourceBanner, t('importer.err.preview_failed', { error: errText }), 'error');
-      return;
+      return false;
     }
 
     const maps = res.data.maps || [];
     if (maps.length === 0) {
       showPreviewState('empty');
       setBanner(sourceBanner, t('importer.err.no_pins_found'), 'warn');
-      return;
+      return false;
     }
 
     await refreshReadiness();
     renderPreview(res.data);
+    return true;
   }
 
   // -------------------------------------------------------------------------
@@ -723,7 +775,10 @@
 
     setBanner(
       sourceBanner,
-      t('importer.appsample.tab_read_ok', { count: res.foundIds.length }),
+      t('importer.appsample.tab_read_ok', {
+        count: res.foundIds.length,
+        target: providerName(activeTarget)
+      }),
       'success'
     );
     await runPreviewRequest(
@@ -732,20 +787,196 @@
         found_ids: res.foundIds,
         markers: res.markers
       },
-      t('importer.preview.matching_appsample', { count: res.foundIds.length })
+      t('importer.preview.matching_appsample', {
+        count: res.foundIds.length,
+        target: providerName(activeTarget)
+      })
     );
   }
 
-  async function handleAppsampleFile(file) {
+  const MAX_TRAVEL_GUIDE_FILE_BYTES = 64 * 1024 * 1024;
+  const MAX_TRAVEL_GUIDE_TOTAL_BYTES = 128 * 1024 * 1024;
+  let copyTgPathTimer = null;
+
+  // Travel Guide exports `{ version, exportedAt, collected: { "<markerId>": <timestampMs> } }`
+  // using the same marker IDs as Appsample v5, with no coordinates embedded.
+  function parseTravelGuideCollected(parsed) {
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      Array.isArray(parsed) ||
+      parsed.markers ||
+      parsed.catalog ||
+      !parsed.collected ||
+      typeof parsed.collected !== 'object' ||
+      Array.isArray(parsed.collected)
+    ) {
+      return null;
+    }
+    const ids = new Set();
+    for (const [key, val] of Object.entries(parsed.collected)) {
+      if (!/^\d+$/.test(key)) continue;
+      if (typeof val !== 'number' || !Number.isFinite(val)) continue;
+      const n = Number(key);
+      if (Number.isSafeInteger(n) && n > 0) ids.add(n);
+    }
+    return Array.from(ids).sort((a, b) => a - b);
+  }
+
+  async function previewTravelGuideIds(tgIds) {
+    if (tgIds.length === 0) {
+      setBanner(sourceBanner, t('importer.appsample.travel_guide_empty'), 'warn');
+      return;
+    }
+    const res = await sendBg({ kind: 'READ_APPSAMPLE_TAB', filterIds: tgIds });
+    if (!res || !res.ok) {
+      const msg = (res && res.noTab)
+        ? t('importer.appsample.travel_guide_need_tab', { count: tgIds.length })
+        : t('importer.err.read_failed', { error: (res && res.error) || 'Unknown error' });
+      setBanner(sourceBanner, msg, 'warn');
+      return;
+    }
+    if (!res.catalogReady || !Array.isArray(res.markers) || res.markers.length === 0) {
+      setBanner(sourceBanner, t('importer.status.appsample_loading'), 'warn');
+      return;
+    }
+    const availableIds = new Set(res.markers.map((m) => Number(m.id)));
+    const resolvedCount = tgIds.reduce((sum, id) => sum + (availableIds.has(id) ? 1 : 0), 0);
+    const missingCount = tgIds.length - resolvedCount;
+    if (resolvedCount === 0) {
+      setBanner(sourceBanner, t('importer.appsample.travel_guide_none_resolved', { count: tgIds.length }), 'warn');
+      return;
+    }
+    const ok = await runPreviewRequest(
+      {
+        source: 'appsample',
+        found_ids: tgIds,
+        markers: res.markers
+      },
+      t('importer.preview.matching_appsample', {
+        count: resolvedCount,
+        target: providerName(activeTarget)
+      })
+    );
+    if (ok) {
+      const msg = missingCount > 0
+        ? t('importer.appsample.travel_guide_loaded_partial', {
+            resolved: resolvedCount,
+            total: tgIds.length,
+            missing: missingCount
+          })
+        : t('importer.appsample.travel_guide_loaded', { count: resolvedCount });
+      setBanner(sourceBanner, msg, 'success');
+    }
+  }
+
+  async function handleTravelGuideFiles(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+    const permPromise = requestOptionalOrigins([
+      ...originsForProvider('appsample'),
+      ...originsForProvider(activeTarget)
+    ]);
+    try {
+      if (!(await permPromise)) {
+        showPermissionRetryBanner(files);
+        return;
+      }
+      const lowerName = (f) => String((f && f.name) || '').toLowerCase();
+      const ldbLogFiles = files.filter((f) => lowerName(f).endsWith('.ldb') || lowerName(f).endsWith('.log'));
+      const jsonFile = files.find((f) => lowerName(f).endsWith('.json'));
+
+      if (ldbLogFiles.length > 0) {
+        if (!window.GHTravelGuideReader || typeof window.GHTravelGuideReader.extractFromLevelDbBuffers !== 'function') {
+          setBanner(sourceBanner, t('importer.err.read_failed', { error: 'Travel Guide reader unavailable' }), 'error');
+          return;
+        }
+        setBanner(sourceBanner, t('importer.travel_guide.reading_files', { count: ldbLogFiles.length }), 'info');
+        const buffers = [];
+        let totalBytes = 0;
+        for (const f of ldbLogFiles) {
+          const fileSize = typeof f.size === 'number' && Number.isFinite(f.size) && f.size >= 0 ? f.size : null;
+          if (fileSize !== null && fileSize > MAX_TRAVEL_GUIDE_FILE_BYTES) continue;
+          if (fileSize !== null && totalBytes + fileSize > MAX_TRAVEL_GUIDE_TOTAL_BYTES) break;
+          const ab = await f.arrayBuffer();
+          if (ab.byteLength > MAX_TRAVEL_GUIDE_FILE_BYTES) continue;
+          if (totalBytes + ab.byteLength > MAX_TRAVEL_GUIDE_TOTAL_BYTES) break;
+          totalBytes += ab.byteLength;
+          buffers.push({ name: f.name, bytes: new Uint8Array(ab) });
+        }
+        if (buffers.length === 0) {
+          setBanner(sourceBanner, t('importer.travel_guide.no_data_in_files'), 'warn');
+          return;
+        }
+        const extracted = window.GHTravelGuideReader.extractFromLevelDbBuffers(buffers);
+        if (!extracted || !extracted.ok) {
+          const code = (extracted && extracted.errorCode) || '';
+          const msg = code === 'empty_collected'
+            ? t('importer.appsample.travel_guide_empty')
+            : code === 'invalid_data'
+              ? t('importer.appsample.invalid_file')
+              : t('importer.travel_guide.no_data_in_files');
+          setBanner(sourceBanner, msg, 'warn');
+          return;
+        }
+        await previewTravelGuideIds(extracted.ids);
+        return;
+      }
+
+      if (jsonFile) {
+        await handleAppsampleFile(jsonFile, { skipPermissionCheck: true });
+        return;
+      }
+
+      setBanner(sourceBanner, t('importer.travel_guide.wrong_files'), 'warn');
+    } catch (err) {
+      setBanner(sourceBanner, t('importer.err.read_failed', { error: (err && err.message) || 'Unknown error' }), 'error');
+    }
+  }
+
+  async function handleCopyTravelGuidePath() {
+    const pathText = (tgLevelDbPathEl && tgLevelDbPathEl.textContent)
+      || '%LOCALAPPDATA%\\Overwolf\\CefBrowserCache\\Default\\Local Storage\\leveldb';
+    try {
+      await navigator.clipboard.writeText(pathText);
+      const labelEl = btnCopyTgPath && btnCopyTgPath.querySelector('.btn-label');
+      if (labelEl) {
+        if (copyTgPathTimer) clearTimeout(copyTgPathTimer);
+        labelEl.textContent = t('importer.travel_guide.copied');
+        copyTgPathTimer = setTimeout(() => {
+          copyTgPathTimer = null;
+          labelEl.textContent = t('importer.travel_guide.copy_path');
+        }, 1600);
+      }
+    } catch (_err) {
+      // Ignore clipboard failures; user can still select text manually.
+    }
+  }
+
+  async function handleAppsampleFile(file, opts = {}) {
     if (!file) return;
-    const permPromise = requestOptionalOrigins(originsForProvider(activeTarget));
+    const permPromise = (opts && opts.skipPermissionCheck)
+      ? Promise.resolve(true)
+      : requestOptionalOrigins([
+          ...originsForProvider('appsample'),
+          ...originsForProvider(activeTarget)
+        ]);
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        showPermissionRetryBanner(files);
         return;
       }
       const parsed = JSON.parse(text);
+      const tgIds = parseTravelGuideCollected(parsed);
+      if (tgIds !== null) {
+        await previewTravelGuideIds(tgIds);
+        return;
+      }
+      if (!parsed || typeof parsed !== 'object') {
+        setBanner(sourceBanner, t('importer.appsample.invalid_file'), 'error');
+        return;
+      }
       const foundIds = parsed.found_ids || parsed.ids || null;
       const markers = parsed.markers || parsed.catalog || (Array.isArray(parsed) ? parsed : null);
       if (!markers) {
@@ -771,7 +1002,7 @@
     try {
       const text = await file.text();
       if (!(await permPromise)) {
-        setBanner(sourceBanner, t('importer.err.permission_denied'), 'warn');
+        showPermissionRetryBanner(files);
         return;
       }
       const parsed = JSON.parse(text);
@@ -780,7 +1011,7 @@
           source: 'kongying',
           kongying_payload: parsed
         },
-        t('importer.preview.matching_kongying')
+        t('importer.preview.matching_kongying', { target: providerName(activeTarget) })
       );
     } catch (err) {
       setBanner(sourceBanner, t('importer.err.invalid_json', { error: err.message }), 'error');
@@ -813,13 +1044,20 @@
       return;
     }
 
-    setBanner(sourceBanner, t('importer.kongying.tab_read_ok', { count: res.ids.length }), 'success');
+    setBanner(
+      sourceBanner,
+      t('importer.kongying.tab_read_ok', {
+        count: res.ids.length,
+        target: providerName(activeTarget)
+      }),
+      'success'
+    );
     await runPreviewRequest(
       {
         source: 'kongying',
         kongying_ids: res.ids
       },
-      t('importer.preview.matching_kongying')
+      t('importer.preview.matching_kongying', { target: providerName(activeTarget) })
     );
   }
 
@@ -942,7 +1180,14 @@
           undoBtn.disabled = true;
           undoBtn.title = t('importer.history.undo_error', { error: 'account_mismatch' });
         }
-        undoBtn.addEventListener('click', () => handleUndoSnapshot(snap, undoBtn));
+        undoBtn.addEventListener('click', () => {
+          armInlineActionConfirm(
+            undoBtn,
+            () => t('importer.history.undo_btn', { count: snap.total_applied || 0 }),
+            () => t('importer.history.undo_confirm_btn', { count: snap.total_applied || 0, target: tgtLabel }),
+            () => handleUndoSnapshot(snap, undoBtn)
+          );
+        });
         row.appendChild(undoBtn);
       }
       historyList.appendChild(row);
@@ -1019,6 +1264,9 @@
     }
     if (flatIds.length === 0) {
       return { cancelled: false, error: null, donePins: 0, totalPins: 0, appliedByMap: {} };
+    }
+    if (cancelRequested) {
+      return { cancelled: true, error: null, donePins: 0, totalPins: flatIds.length, appliedByMap: {} };
     }
 
     const kind = target === 'appsample' ? 'APPSAMPLE_BATCH_MARK' : 'KONGYING_BATCH_MARK';
@@ -1172,6 +1420,7 @@
     syncRunning = true;
     cancelRequested = false;
     btnEl.disabled = true;
+    btnCancelSync.hidden = tgt !== 'hoyolab';
     progressWrap.hidden = false;
     setBanner(syncBanner, '');
 
@@ -1192,9 +1441,17 @@
     );
 
     syncRunning = false;
+    btnCancelSync.hidden = true;
     if (res.error) {
       btnEl.disabled = false;
       setBanner(syncBanner, t('importer.history.undo_error', { error: res.error }), 'error');
+    } else if (res.cancelled) {
+      btnEl.disabled = false;
+      setBanner(
+        syncBanner,
+        t('importer.history.undo_cancelled', { done: res.donePins, total: res.totalPins }),
+        'warn'
+      );
     } else {
       await markSnapshotReverted(snap.id);
       if (tgt === 'hoyolab') {
@@ -1254,6 +1511,12 @@
       inputEl.value = '';
       if (f) onFile(f);
     });
+    labelEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (typeof inputEl.click === 'function') inputEl.click();
+      }
+    });
     labelEl.addEventListener('dragover', (e) => {
       e.preventDefault();
       labelEl.classList.add('is-dragover');
@@ -1264,6 +1527,32 @@
       labelEl.classList.remove('is-dragover');
       const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
       if (f) onFile(f);
+    });
+  }
+
+  function bindMultiDropzone(labelEl, inputEl, onFiles) {
+    if (!labelEl || !inputEl) return;
+    inputEl.addEventListener('change', () => {
+      const files = inputEl.files ? Array.from(inputEl.files) : [];
+      inputEl.value = '';
+      if (files.length > 0) onFiles(files);
+    });
+    labelEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        if (typeof inputEl.click === 'function') inputEl.click();
+      }
+    });
+    labelEl.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      labelEl.classList.add('is-dragover');
+    });
+    labelEl.addEventListener('dragleave', () => labelEl.classList.remove('is-dragover'));
+    labelEl.addEventListener('drop', (e) => {
+      e.preventDefault();
+      labelEl.classList.remove('is-dragover');
+      const files = e.dataTransfer && e.dataTransfer.files ? Array.from(e.dataTransfer.files) : [];
+      if (files.length > 0) onFiles(files);
     });
   }
 
@@ -1331,16 +1620,58 @@
   }
 
   if (btnReadHoyolab) btnReadHoyolab.addEventListener('click', handleReadHoyolabTab);
-  btnReadAppsample.addEventListener('click', handleReadAppsampleTab);
+  if (btnReadAppsample) btnReadAppsample.addEventListener('click', handleReadAppsampleTab);
+  if (btnJumpTravelGuide) {
+    btnJumpTravelGuide.addEventListener('click', () => {
+      if (activeSource !== 'appsample') switchDirection('appsample', null);
+      const tgLabel = inputTravelGuideFiles && inputTravelGuideFiles.closest('label');
+      const tgDetails = panelAppsample && panelAppsample.querySelector('details.tg-guide');
+      if (tgDetails) tgDetails.open = true;
+      if (tgLabel && typeof tgLabel.scrollIntoView === 'function') {
+        tgLabel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+      if (tgLabel && typeof tgLabel.focus === 'function') {
+        try { tgLabel.focus({ preventScroll: true }); } catch (_) { tgLabel.focus(); }
+      }
+    });
+  }
+  if (btnCopyTgPath) btnCopyTgPath.addEventListener('click', handleCopyTravelGuidePath);
   btnReadKongying.addEventListener('click', handleReadKongyingTab);
   bindDropzone(inputAppsampleFile.closest('label'), inputAppsampleFile, handleAppsampleFile);
+  if (inputTravelGuideFiles) {
+    bindMultiDropzone(inputTravelGuideFiles.closest('label'), inputTravelGuideFiles, handleTravelGuideFiles);
+  }
   bindDropzone(inputKongyingFile.closest('label'), inputKongyingFile, handleKongyingFile);
 
   chkTierExact.addEventListener('change', updateSelectionTotals);
   chkTierMedium.addEventListener('change', updateSelectionTotals);
   chkTierAmbig.addEventListener('change', updateSelectionTotals);
 
-  btnStartSync.addEventListener('click', handleStartSync);
+  btnStartSync.addEventListener('click', () => {
+    if (syncRunning || !currentPreview || !targetReady) return;
+    const tgt = currentPreview.target || activeTarget;
+    const { total } = computeSelectedMapIds();
+    if (total === 0) return;
+    if (btnStartSync.dataset.confirmArmed !== '1') {
+      btnStartSync.dataset.confirmArmed = '1';
+      btnStartSync.classList.add('is-confirm-armed');
+      setBtnLabel(btnStartSync, t('importer.sync.confirm_btn', { count: total, target: providerName(tgt) }));
+      if (startSyncConfirmTimer) clearTimeout(startSyncConfirmTimer);
+      startSyncConfirmTimer = setTimeout(() => {
+        disarmStartSyncConfirm();
+        if (currentPreview) {
+          const cur = computeSelectedMapIds().total;
+          setBtnLabel(
+            btnStartSync,
+            t('importer.sync.start_btn_count', { count: cur, target: providerName(currentPreview.target || activeTarget) })
+          );
+        }
+      }, 4000);
+      return;
+    }
+    disarmStartSyncConfirm();
+    void handleStartSync();
+  });
   if (btnDownloadKongying) {
     btnDownloadKongying.addEventListener('click', handleDownloadKongyingJson);
   }
