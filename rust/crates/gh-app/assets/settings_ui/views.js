@@ -13,8 +13,8 @@ window.GH_VIEWS = (() => {
     nav_guide_next: ["Next Guide Tip", "Cycles community guide suggestions"],
     nav_toggle: ["Toggle Mini-HUD", "Shows or hides the in-game Mini-HUD"],
     nav_unlock: ["Cancel Target Lock", "Clears the currently locked target pin"],
-    nav_layout: ["Edit HUD & Radar Layout", "Enables drag/resize layout mode in game"],
-    nav_detour: ["Quick Detour", "Locks an off-route nearby pin within 15m"],
+    nav_layout: ["Edit HUD & Radar Layout", "Enables drag/resize layout mode in game (press Esc to exit)"],
+    nav_detour: ["Quick Detour (Focus ★ Override)", "Locks an off-route or non-focused nearby pin within 15m"],
     radar_toggle: ["Toggle Live Radar", "Enables or disables the floating 60fps Radar"],
     route_prev: ["Previous Route Section", "Jumps to the previous route section"],
     route_next: ["Next Route Section", "Jumps to the next route section"],
@@ -340,7 +340,7 @@ window.GH_VIEWS = (() => {
           }),
           createToggleRow({
             label: "Visible in Screenshots / OBS Capture",
-            desc: "Toggles WDA_NONE vs WDA_EXCLUDEFROMCAPTURE on HUD & Radar windows.",
+            desc: "Toggles WDA_NONE vs WDA_EXCLUDEFROMCAPTURE on HUD, Radar & toast notifications.",
             checked: draft.nav_hud_capture_visible,
             onChange: (v) => patchDraft({ nav_hud_capture_visible: v })
           }),
@@ -363,7 +363,7 @@ window.GH_VIEWS = (() => {
       }),
       createCard({
         title: "Floating Live Radar Map",
-        subtitle: "Zero CPU/RAM overhead when disabled.",
+        subtitle: "HiDPI/4K scaled with high-contrast snow borders. Zero CPU/RAM overhead when disabled.",
         rows: [
           createToggleRow({
             label: "Enable Live Radar",
